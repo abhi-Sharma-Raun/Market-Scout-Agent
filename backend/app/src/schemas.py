@@ -1,5 +1,6 @@
 from typing import List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class HiringInfo(BaseModel):
@@ -12,22 +13,33 @@ class HiringInfo(BaseModel):
     )
     skills_required: Optional[str] = Field(default="", description="Skills explicitly required by the hiring request.")
     industry: Optional[str] = Field(default="", description="Industry specified by the hiring request.")
+    currency: Optional[str] = Field(default=None, pattern=r"^[A-Z]{3}$", description="Requested ISO 4217 salary currency code in uppercase, or null if unspecified.")
     additional_details: Optional[str] = Field(default="", description="Other relevant details supplied by the user.")
 
 
 class ClarityAssesment(BaseModel):
     reasoning: str = Field(description="Briefly explain which details make the request actionable or require clarification.")
-    missing_info: Optional[List[str]] = Field(default=None, description="Important hiring details that were omitted, or null if none are missing.")
-    ambiguous_info: Optional[List[str]] = Field(description="Hiring details with more than one plausible interpretation, or null if none are ambiguous.")
+    missing_info: Optional[List[str]] = Field(
+        default=None, description="Important hiring details that were omitted, or null if none are missing."
+    )
+    ambiguous_info: Optional[List[str]] = Field(
+        description="Hiring details with more than one plausible interpretation, or null if none are ambiguous."
+    )
     is_desc_clear: bool = Field(description="Whether the request is clear enough to proceed to search planning.")
-    clarification_questions: Optional[List[str]] = Field(default=None, description="One to three targeted follow-up questions, or null if clarification is unnecessary.")
-    hiring_info: Optional[HiringInfo] = Field(description="Structured hiring details when the request is clear. Use null when clarification is still needed.")
+    clarification_questions: Optional[List[str]] = Field(
+        default=None, description="One to three targeted follow-up questions, or null if clarification is unnecessary."
+    )
+    hiring_info: Optional[HiringInfo] = Field(
+        description="Structured hiring details when the request is clear. Use null when clarification is still needed."
+    )
 
 
 class SearchQuery(BaseModel):
     target_role: str = Field(description="Job title targeted by this query.")
     query: str = Field(description="Search text containing the title and any useful qualifying keywords.")
-    priority: Literal["primary", "secondary"] = Field(description="Use primary for the closest match to the requested role and secondary for relevant variants.")
+    priority: Literal["primary", "secondary"] = Field(
+        description="Use primary for the closest match to the requested role and secondary for relevant variants."
+    )
     rationale: str = Field(description="Explain how the query covers the requested role or a relevant title variant.")
 
 
@@ -36,12 +48,30 @@ class SearchPlan(BaseModel):
     location_scope: Literal["city", "region", "country"] = Field(description="Geographic scope of the location.")
     seniority: Optional[str] = Field(default=None, description="Seniority targeted by the search, if specified.")
     queries: List[SearchQuery] = Field(description="Primary query and relevant alternative title or keyword queries.")
-    work_mode: Literal["remote only", "on-site only", "hybrid", "any"] = Field(description="Work arrangement requested for the search.")
+    work_mode: Literal["remote only", "on-site only", "hybrid", "any"] = Field(
+        description="Work arrangement requested for the search."
+    )
     date_range_days: int = Field(gt=0, description="Maximum posting age in days.")
     target_postings: int = Field(gt=0, description="Target number of unique postings to collect.")
     required_skills: List[str] = Field(default_factory=list, description="Skills explicitly required for the role.")
-    excluded_keywords: Optional[List[str]] = Field(default_factory=list, description="Keywords to exclude because they would retrieve irrelevant postings.")
+    excluded_keywords: Optional[List[str]] = Field(
+        default_factory=list, description="Keywords to exclude because they would retrieve irrelevant postings."
+    )
     assumptions: str = Field(description="Assumptions made when translating the hiring request into a search plan.")
+
+
+class SearchPlanDecision(BaseModel):
+    review_version: int = Field(ge=1, description="Version of the proposal shown to the reviewer.")
+    action: Literal["approve", "revise"] = Field(description="Approve the proposal or request a revision.")
+    feedback: Optional[str] = Field(default=None, max_length=4000, description="Requested changes when revising.")
+
+    @model_validator(mode="after")
+    def validate_feedback(self):
+        if self.feedback is not None:
+            self.feedback = self.feedback.strip() or None
+        if self.action == "revise" and self.feedback is None:
+            raise ValueError("Explain what to change before requesting a revision.")
+        return self
 
 
 class JobPosting(BaseModel):
@@ -53,7 +83,9 @@ class JobPosting(BaseModel):
     employment_type: Optional[str] = Field(default=None, description="Employment schedule or status, such as full-time.")
     contract_type: Optional[str] = Field(default=None, description="Contract basis, such as permanent or fixed-term.")
     seniority: Optional[str] = Field(default=None, description="Seniority supplied by the provider, if known.")
-    work_mode: Optional[Literal["hybrid", "on-site only", "remote only"]] = Field(default=None, description="Reported work arrangement. Use null when the arrangement is unknown.")
+    work_mode: Optional[Literal["hybrid", "on-site only", "remote only"]] = Field(
+        default=None, description="Reported work arrangement. Use null when the arrangement is unknown."
+    )
     salary_min: Optional[float] = Field(default=None, description="Lower bound of the reported pay range.")
     salary_max: Optional[float] = Field(default=None, description="Upper bound of the reported pay range.")
     currency: Optional[str] = Field(default=None, description="ISO 4217 code for the salary bounds, if known.")
@@ -112,8 +144,8 @@ class DemandMetrics(BaseModel):
 class CompensationMetrics(BaseModel):
     currency: str = Field(description="ISO 4217 currency code used for the normalized compensation figures.")
     period: str = Field(description="Pay period used for the normalized figures, such as annual.")
-    disclosed_postings: int = Field(description="Number of relevant postings with usable, normalized salary data.")
-    disclosure_rate: float = Field(description="Percentage of relevant postings with usable, normalized salary data.")
+    disclosed_postings: int = Field(description="Number of relevant postings disclosing a salary bound.")
+    disclosure_rate: float = Field(description="Percentage of relevant postings disclosing a salary bound.")
     excluded_postings: int = Field(description="Number of relevant postings whose reported salary could not be normalized.")
     observed_min: Optional[float] = Field(default=None, description="Lowest normalized salary bound in the sample.")
     observed_max: Optional[float] = Field(default=None, description="Highest normalized salary bound in the sample.")
@@ -144,7 +176,13 @@ class MarketInsight(BaseModel):
     confidence: Literal["High", "Medium", "Low"] = Field(
         description="Confidence based on the quality, consistency, and amount of supporting evidence."
     )
-    evidence_count: int = Field(description="Number of relevant postings supporting this finding.")
+    evidence_count: int = Field(ge=1, description="Exact number of relevant postings supporting this finding.")
+    evidence_metric: Literal["relevant_postings", "recent_7_days", "recent_30_days", "recent_90_days", "employer", "normalized_salaries", "salary_disclosures", "skill"] = Field(
+        description="The supplied metric that provides the evidence count."
+    )
+    evidence_label: Optional[str] = Field(
+        default=None, description="Exact employer or skill name for employer or skill evidence. Use null otherwise."
+    )
     explanation: str = Field(description="Explain how the supplied evidence supports the finding and what limits it.")
 
 
@@ -167,7 +205,7 @@ class MarketBrief(BaseModel):
     summary: str = Field(description="Two to three sentences summarizing the market for the requested role and location.")
     insights: list[MarketInsight] = Field(description="Findings backed by the supplied demand, pay, employer, or skill data.")
     recommendations: MarketRecommendations = Field(description="Practical job advertisement recommendations.")
-    hiring_outlook: HiringOutlook = Field(description="An overall hiring outlook and a brief evidence-based reason.")
+    hiring_outlook: Optional[HiringOutlook] = Field(description="Evidence-based hiring outlook, or null when no relevant evidence exists.")
     run_notes: list[str] = Field(
         description="Relevant assumptions, clarification questions and answers, posting counts, and data limitations."
     )

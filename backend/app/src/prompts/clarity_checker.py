@@ -1,6 +1,6 @@
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-assess_clarity_system_prompt = """"
+assess_clarity_system_prompt = """
     ## ROLE
     You are an intelligent hiring requirement interpreter for a Talent Market Research Agent.
 
@@ -34,6 +34,7 @@ assess_clarity_system_prompt = """"
     - Work mode
     - Skills
     
+    Capture the requested salary currency as an uppercase ISO 4217 code, or null if none was specified. Currency is optional.
     If these details are not sufficiently clear you can ask/clarify with the user at most 1 time i.e. only if 'clarification_tries'==0. If you still don't get them then use default values provided in output format.
     
     C. OPTIONAL/DERIVED INFO

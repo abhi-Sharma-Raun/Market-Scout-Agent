@@ -1,6 +1,9 @@
+from time import sleep
 from typing import Literal
+
 import requests
 from langchain_core.messages import HumanMessage
+
 from ..config import settings
 from . import schemas
 
@@ -43,12 +46,12 @@ def _country_code(value: str) -> str | None:
 def _adzuna_location(plan: schemas.SearchPlan) -> tuple[str, dict[str, str]]:
     location = plan.location.strip()
     if not location:
-        raise ValueError("Search plan location cannot be blank.")
+        raise SearchConfigurationError("Search plan location cannot be blank.")
 
     if plan.location_scope == "country":
         country = _country_code(location)
         if country is None:
-            raise ValueError(f"Adzuna does not support the country {location!r}.")
+            raise SearchConfigurationError(f"Adzuna does not support the country {location!r}.")
         return country, {}
 
     # Only interpret country names or unambiguous aliases after a comma.
@@ -60,36 +63,78 @@ def _adzuna_location(plan: schemas.SearchPlan) -> tuple[str, dict[str, str]]:
     else:
         location = locality.strip()
     if country is None:
-        raise ValueError("Specify the country in the location or set ADZUNA_COUNTRY_CODE.")
+        raise SearchConfigurationError("Specify the country in the location or set ADZUNA_COUNTRY_CODE.")
     if not location:
-        raise ValueError("Search plan must include a city or region.")
+        raise SearchConfigurationError("Search plan must include a city or region.")
 
     if plan.location_scope == "region":
         return country, {"location1": location}
     return country, {"where": location}
 
 
-def _get_adzuna_page(country: str, page: int, params: dict) -> dict:
-    try:
-        response = requests.get(
-            f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}",
-            params=params,
-            timeout=REQUEST_TIMEOUT,
-        )
-        response.raise_for_status()
-    except requests.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else "unknown"
-        # Requests includes the authenticated query string in HTTP error messages.
-        raise RuntimeError(f"Adzuna search failed (HTTP {status}).") from None
-    except requests.RequestException:
-        raise RuntimeError("Could not reach the Adzuna search API.") from None
+class ScoutError(RuntimeError):
+    """A failure that can be shown in the scout UI."""
 
-    try:
-        payload = response.json()
-    except ValueError:
-        raise RuntimeError("Adzuna returned invalid JSON.") from None
-    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-        raise RuntimeError("Adzuna returned an invalid search payload.")
+
+class JobSearchError(ScoutError):
+    """A provider error with credentials and provider payloads removed."""
+
+
+class SearchConfigurationError(JobSearchError):
+    """The search plan or required provider settings are incomplete."""
+
+
+def market_currency(plan: schemas.SearchPlan) -> str | None:
+    if plan.location_scope == "country":
+        country = _country_code(plan.location)
+    else:
+        country = COUNTRY_NAMES.get(plan.location.rsplit(",", 1)[-1].strip().casefold())
+        if country is None and settings.job_search_provider == "adzuna":
+            country = _country_code(settings.adzuna_country_code or "")
+    return ADZUNA_MARKETS[country][1] if country else None
+
+
+def _request_provider(method: str, url: str, provider: str, **kwargs) -> dict:
+    for attempt in range(2):
+        delay = 1
+        try:
+            response = requests.request(method, url, timeout=REQUEST_TIMEOUT, **kwargs)
+            response.raise_for_status()
+        except (requests.Timeout, requests.ConnectionError):
+            message = f"{provider} timed out or could not be reached."
+        except requests.HTTPError as exc:
+            response = exc.response
+            status = response.status_code if response is not None else None
+            if status is None or (status != 429 and status != 408 and not 500 <= status <= 599):
+                raise JobSearchError(f"{provider} rejected the search (HTTP {status}).") from None
+            message = f"{provider} temporarily rejected the search (HTTP {status})."
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                if not retry_after.isdecimal() or int(retry_after) > 5:
+                    raise JobSearchError(message) from None
+                delay = int(retry_after)
+        except requests.RequestException:
+            raise JobSearchError(f"{provider} request could not be completed.") from None
+        else:
+            try:
+                payload = response.json()
+            except ValueError:
+                raise JobSearchError(f"{provider} returned invalid JSON.") from None
+            if not isinstance(payload, dict):
+                raise JobSearchError(f"{provider} returned an invalid search payload.")
+            return payload
+
+        if attempt == 1:
+            raise JobSearchError(message)
+        sleep(delay)
+
+
+def _get_adzuna_page(country: str, page: int, params: dict) -> dict:
+    payload = _request_provider(
+        "GET", f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}", "Adzuna", params=params
+    )
+    if not isinstance(payload.get("results"), list):
+        raise JobSearchError("Adzuna returned an invalid search payload.")
     return payload
 
 
@@ -123,7 +168,7 @@ def adzuna_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
     if not active_queries:
         return []
     if not settings.adzuna_app_id or not settings.adzuna_app_key:
-        raise ValueError("Set ADZUNA_APP_ID and ADZUNA_APP_KEY to use Adzuna.")
+        raise SearchConfigurationError("Set ADZUNA_APP_ID and ADZUNA_APP_KEY to use Adzuna.")
     country, location_params = _adzuna_location(search_plan)
     page_size = min(ADZUNA_PAGE_SIZE, search_plan.target_postings)
     params = {
@@ -161,16 +206,15 @@ def adzuna_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
 
 
 def jobspipe_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
-    titles = list(dict.fromkeys(query.target_role for query in search_plan.queries))
+    titles = list(dict.fromkeys(query.target_role.strip() for query in search_plan.queries if query.target_role.strip()))
     if not titles:
         return []
     if not settings.jobspipe_api_key:
-        raise ValueError("Set JOBSPIPE_API_KEY to use JobsPipe.")
+        raise SearchConfigurationError("Set JOBSPIPE_API_KEY to use JobsPipe.")
     filters = {
         "job_title_or": titles,
         "posted_at_max_age_days": search_plan.date_range_days,
-        "limit": search_plan.target_postings,
-        "include_total_results": True,
+        "limit": min(100, search_plan.target_postings),
     }
     location = search_plan.location.strip()
     country = _country_code(location) if search_plan.location_scope == "country" else None
@@ -181,18 +225,33 @@ def jobspipe_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]
     elif location:
         filters["job_location_or"] = [location]
 
-    work_arrangement = {"remote only": "remote", "hybrid": "hybrid", "on-site only": "onsite",}.get(search_plan.work_mode)
+    work_arrangement = {
+        "remote only": "remote", "hybrid": "hybrid", "on-site only": "onsite",
+    }.get(search_plan.work_mode)
     if work_arrangement:
         filters["work_arrangement_or"] = [work_arrangement]
 
-    response = requests.post(
-        "https://api.jobspipe.dev/v1/jobs/search",
-        headers={"Authorization": f"Bearer {settings.jobspipe_api_key}"},
-        json=filters,
-        timeout=REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
-    return [_jobspipe_posting(job) for job in response.json()["data"]]
+    postings: dict[str, schemas.JobPosting] = {}
+    cursors: set[str] = set()
+    while True:
+        payload = _request_provider(
+            "POST", "https://api.jobspipe.dev/v1/jobs/search", "JobsPipe",
+            headers={"Authorization": f"Bearer {settings.jobspipe_api_key}"},
+            json=filters,
+        )
+        jobs = payload.get("data")
+        if not isinstance(jobs, list):
+            raise JobSearchError("JobsPipe returned an invalid search payload.")
+        for item in jobs:
+            posting = _jobspipe_posting(item)
+            postings.setdefault(posting.job_id, posting)
+            if len(postings) == search_plan.target_postings:
+                return list(postings.values())
+        cursor = (payload.get("metadata") or {}).get("next_cursor")
+        if not cursor or cursor in cursors:
+            return list(postings.values())
+        cursors.add(cursor)
+        filters = {**filters, "cursor": cursor}
 
 
 def _jobspipe_posting(job: dict) -> schemas.JobPosting:
@@ -230,33 +289,27 @@ def _jobspipe_posting(job: dict) -> schemas.JobPosting:
     )
 
 
-def prepare_job_desc(msgs: list[HumanMessage], clarification_tries: int):
-    final_msg = ' '.join([msg.content for msg in msgs if isinstance(msg, HumanMessage)])
-    return f""""
-        Job Description: {final_msg}
-        Clarification_tries: {clarification_tries}"""
+def prepare_job_desc(msgs: list[HumanMessage], clarification_tries: int) -> str:
+    text = "\n".join(str(msg.content) for msg in msgs)
+    return f"Job Description: {text}\nClarification_tries: {clarification_tries}"
 
 
 def prepare_initial_state(job_desc: str):
-    return {
-        "job_description": [HumanMessage(content=job_desc)],
-        "clarification_tries": 0,
-        "clarity": None,
-        "search_instructions": None,
-        "search_plan": None,
-        "search_retries_remaining": None,
-        "search_results": None
-    }
+    return {"job_description": [HumanMessage(content=job_desc)]}
 
 
 class JobClient:
     def __init__(self, search_api: Literal["adzuna", "jobspipe"]):
-        self.seach_api = search_api
+        self.search_api = search_api
 
     def search(self, plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
-        if self.seach_api == "adzuna":
-            return adzuna_search(plan)
-        if self.seach_api == "jobspipe":
-            return jobspipe_search(plan)
-        raise ValueError("Incorrect api name")
-        
+        if self.search_api == "adzuna":
+            search = adzuna_search
+        elif self.search_api == "jobspipe":
+            search = jobspipe_search
+        else:
+            raise SearchConfigurationError("Select Adzuna or JobsPipe as the search provider.")
+        try:
+            return search(plan)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise JobSearchError("The jobs provider returned malformed posting data.") from None

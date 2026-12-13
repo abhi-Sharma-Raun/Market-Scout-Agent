@@ -1,12 +1,14 @@
 import json
+import math
 import re
 import statistics
 from collections import Counter
 from datetime import datetime, date, timezone
 from pathlib import Path
 from typing import Any, Optional
+from langchain_core.exceptions import OutputParserException
 from langchain_core.prompts import ChatPromptTemplate
-from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief
+from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief, MarketRecommendations
 from .prompts.job_results_analysis_prompt import BATCH_ANALYSIS_SYSTEM_PROMPT, MARKET_BRIEF_SYSTEM_PROMPT
 
 
@@ -127,7 +129,7 @@ async def analyze_batch(batch_id: int, jobs: list[dict], hiring_requirements: di
 # RUN ALL BATCHES
 # ============================================================
 
-async def analyze_all_batches(postings: list, hiring_requirements: dict, llm, batch_size: int = DEFAULT_BATCH_SIZE) -> list[BatchAnalysis]:
+async def analyze_all_batches(postings: list, hiring_requirements: dict, llm, batch_size: int = DEFAULT_BATCH_SIZE, *, start_batch_id: int = 1) -> list[BatchAnalysis]:
 
     if batch_size < 1:
         raise ValueError("batch_size must be positive.")
@@ -155,9 +157,19 @@ async def analyze_all_batches(postings: list, hiring_requirements: dict, llm, ba
 
     results = []
     batches = list(chunk_list(normalized_jobs, batch_size))
-    for batch_id, batch in enumerate(batches, start=1):
-        result = await analyze_batch(batch_id=batch_id, jobs=batch, hiring_requirements=hiring_requirements,llm=llm)
-        results.append(result)
+    for batch_id, batch in enumerate(batches, start=start_batch_id):
+        for attempt in range(2):
+            try:
+                result = await analyze_batch(
+                    batch_id=batch_id, jobs=batch,
+                    hiring_requirements=hiring_requirements, structured_llm=llm,
+                )
+            except (ValueError, OutputParserException):
+                if attempt == 1:
+                    raise
+            else:
+                results.append(result)
+                break
 
     return results
 
@@ -221,6 +233,7 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
         if salary_min is None and salary_max is None:
             continue
 
+        disclosed_count += 1
         currency = get_value(job, "salary_currency", "currency")
         period = get_value(job, "salary_period", "pay_period")
         if not currency or not period:
@@ -230,7 +243,7 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
         try:
             low = float(salary_min if salary_min is not None else salary_max)
             high = float(salary_max if salary_max is not None else salary_min)
-            if low < 0 or high < 0 or low > high:
+            if not math.isfinite(low) or not math.isfinite(high) or low < 0 or high < 0 or low > high:
                 excluded_count += 1
                 continue
 
@@ -245,7 +258,6 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
 
             salary_midpoints.append(midpoint)
             all_salary_bounds.extend([normalized_low, normalized_high])
-            disclosed_count += 1
 
         except (ValueError, TypeError):
             excluded_count += 1
@@ -289,19 +301,28 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
 def aggregate_skills(relevant_job_ids: set[str], batch_results: list[BatchAnalysis]) -> list[SkillMetric]:
 
     skill_counts = Counter()
+    names = {}
+    aliases = {"postgres": "PostgreSQL", "postgresql": "PostgreSQL", "js": "JavaScript", "javascript": "JavaScript"}
     for batch in batch_results:
         for job_result in batch.jobs:
             if job_result.job_id not in relevant_job_ids:
                 continue
             # Count each skill only once per posting.
-            unique_skills = {skill for skill in job_result.skills if skill.strip()}
-            for skill in unique_skills:
-                skill_counts[skill] += 1
+            unique_skills = set()
+            for skill in job_result.skills:
+                label = " ".join(skill.split())
+                if not label:
+                    continue
+                canonical = aliases.get(label.casefold(), label)
+                key = canonical.casefold()
+                names.setdefault(key, canonical)
+                unique_skills.add(key)
+            skill_counts.update(sorted(unique_skills))
 
     total = len(relevant_job_ids)
     metrics = []
     for skill, count in skill_counts.most_common():
-        metrics.append(SkillMetric(skill=skill, posting_count=count, percentage=round(count / total * 100, 2) if total else 0.0))
+        metrics.append(SkillMetric(skill=names[skill], posting_count=count, percentage=round(count / total * 100, 2) if total else 0.0))
 
     return metrics
 
@@ -433,18 +454,68 @@ async def generate_market_brief(hiring_requirements: dict, market_analysis: Mark
 
     chain = prompt | structured_llm
 
-    brief = await chain.ainvoke({
-        "hiring_requirements": json.dumps(hiring_requirements,ensure_ascii=False, default=str),
+    payload = {
+        "hiring_requirements": json.dumps(hiring_requirements, ensure_ascii=False, default=str),
         "market_analysis": market_analysis.model_dump_json(indent=2),
-        "questions_and_answers": json.dumps(questions_and_answers or [],ensure_ascii=False,default=str)
-    })
-    # Basic output validation.
-    relevant_count = market_analysis.total_relevant_postings
-    for insight in brief.insights:
-        if insight.evidence_count > relevant_count:
-            raise ValueError("Brief contains an evidence count greater than the relevant posting count.")
+        "questions_and_answers": json.dumps(questions_and_answers or [], ensure_ascii=False, default=str),
+    }
+    for attempt in range(2):
+        try:
+            brief = MarketBrief.model_validate(await chain.ainvoke(payload))
+            if not brief.insights or brief.hiring_outlook is None:
+                raise ValueError("A populated brief requires insights and a hiring outlook.")
+            validate_insight_evidence(brief, market_analysis)
+            return brief
+        except (ValueError, OutputParserException):
+            if attempt == 1:
+                raise
+            payload["market_analysis"] += (
+                "\nRecheck every evidence metric, label, and count against these figures."
+            )
 
-    return brief
+
+def validate_insight_evidence(brief: MarketBrief, analysis: MarketAnalysis) -> None:
+    counts = {
+        "relevant_postings": analysis.total_relevant_postings,
+        "recent_7_days": analysis.demand.recent_7_days,
+        "recent_30_days": analysis.demand.recent_30_days,
+        "recent_90_days": analysis.demand.recent_90_days,
+        "normalized_salaries": analysis.compensation.sample_count,
+        "salary_disclosures": analysis.compensation.disclosed_postings,
+    }
+    ranked_counts = {
+        "employer": {item.company: item.posting_count for item in analysis.demand.top_employers},
+        "skill": {item.skill: item.posting_count for item in analysis.skills},
+    }
+    levels = {"Low": 0, "Medium": 1, "High": 2}
+    for insight in brief.insights:
+        metric = insight.evidence_metric
+        if metric in ranked_counts:
+            actual = ranked_counts[metric].get(insight.evidence_label)
+        else:
+            actual = counts[metric] if insight.evidence_label is None else None
+        if actual != insight.evidence_count or not 1 <= insight.evidence_count <= analysis.total_relevant_postings:
+            raise ValueError("Brief evidence does not match the supplied metrics.")
+        maximum_confidence = 2 if actual >= 20 else 1 if actual >= 5 else 0
+        if levels[insight.confidence] > maximum_confidence:
+            raise ValueError("Brief confidence exceeds the evidence threshold.")
+    if analysis.compensation.sample_count == 0:
+        brief.recommendations.salary_band = "Insufficient normalized salary data to recommend a range."
+
+
+def insufficient_evidence_brief(hiring_requirements: dict) -> MarketBrief:
+    return MarketBrief(
+        summary="The search found no postings that could support a market assessment. "
+                "Demand, compensation, and hiring difficulty could not be estimated from this run.",
+        insights=[],
+        recommendations=MarketRecommendations(
+            suggested_job_title=hiring_requirements.get("role", "Requested role"),
+            salary_band="Insufficient normalized salary data to recommend a range.",
+            top_skills=[],
+        ),
+        hiring_outlook=None,
+        run_notes=[],
+    )
 
 
 # ============================================================
@@ -473,6 +544,7 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
     comp = analysis.compensation
     lines.append(f"- Salary disclosure rate: {comp.disclosure_rate}% ({comp.disclosed_postings}/{analysis.total_relevant_postings})")
     lines.append(f"- Currency and period: {comp.currency}, {comp.period}")
+    lines.append(f"- Usable salary observations: {comp.sample_count}")
 
     if comp.sample_count:
         lines.append(f"- Observed salary range: {comp.observed_min:,.2f} - {comp.observed_max:,.2f}")
@@ -489,7 +561,9 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
     for index, insight in enumerate(brief.insights,start=1):
         lines.append(f"### {index}. {insight.finding}")
         lines.append(f"- Confidence: {insight.confidence}")
-        lines.append(f"- Evidence: {insight.evidence_count} postings")
+        metric = insight.evidence_metric.replace("_", " ")
+        label = f" ({insight.evidence_label})" if insight.evidence_label else ""
+        lines.append(f"- Evidence: {insight.evidence_count} postings from {metric}{label}")
         lines.append(insight.explanation + "\n")
 
     lines.append("\n## Recommendations\n")
@@ -498,8 +572,11 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
     lines.append("- Top skills: "+ ", ".join(brief.recommendations.top_skills))
     lines.append("\n## Hiring Outlook\n")
 
-    lines.append(f"**{brief.hiring_outlook.category}**")
-    lines.append(brief.hiring_outlook.reason)
+    if brief.hiring_outlook is None:
+        lines.append("Insufficient evidence to assess hiring difficulty.")
+    else:
+        lines.append(f"**{brief.hiring_outlook.category}**")
+        lines.append(brief.hiring_outlook.reason)
     lines.append("\n## Run Notes\n")
     for note in brief.run_notes:
         lines.append(f"- {note}")
@@ -526,9 +603,6 @@ async def analyze_market(postings: list,hiring_requirements: dict,llm_batch, llm
         - json
         - markdown
     """
-
-    if not postings:
-        raise ValueError("Cannot analyze an empty posting collection.")
 
     # Step 1: Analyze postings in batches.
     batch_results = await analyze_all_batches(postings=postings, hiring_requirements=hiring_requirements, llm=llm_batch, batch_size=batch_size)

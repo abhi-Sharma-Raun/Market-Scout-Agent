@@ -13,7 +13,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, ValidationError
 
-from .schemas import ResumeClarificationRequest, SessionResponse, StartScoutRequest
+from .schemas import ReviewSearchPlanRequest, ResumeClarificationRequest, SessionResponse, StartScoutRequest
+from .src.utils import ScoutError, prepare_initial_state
+
+ScoutRequest = StartScoutRequest | ResumeClarificationRequest | ReviewSearchPlanRequest
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SESSION_EVENTS = {
     "running": "agent_status",
     "clarification_required": "clarification_required",
+    "plan_review_required": "plan_review_required",
     "completed": "market_brief_ready",
     "error": "agent_error",
 }
@@ -79,14 +83,16 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
         for item in interrupts:
             value = item.value
             if isinstance(value, dict):
+                if value.get("kind") == "search_plan_review":
+                    return SessionResponse(thread_id=thread_id, status="plan_review_required", search_plan=value["search_plan"], review_version=value["review_version"])
                 value = value.get("questions")
             prompts = value if isinstance(value, list) else [value]
-            questions.extend(prompt.strip() for prompt in prompts if isinstance(prompt, str) and prompt.strip())
+            questions.extend(
+                prompt.strip() for prompt in prompts if isinstance(prompt, str) and prompt.strip()
+            )
         if not questions:
             raise RuntimeError("The graph paused without returning clarification questions.")
-        return SessionResponse(
-            thread_id=thread_id, status="clarification_required", questions=questions
-        )
+        return SessionResponse(thread_id=thread_id, status="clarification_required", questions=questions)
 
     values = snapshot.values
     if snapshot.next or values.get("market_brief") is None:
@@ -112,11 +118,7 @@ async def _publish(session: SessionResponse) -> None:
         logger.exception("Could not publish scout session %s", session.thread_id)
 
 
-async def _run_stage(
-    thread_id: str,
-    request: StartScoutRequest | ResumeClarificationRequest,
-    sid: str | None,
-) -> None:
+async def _run_stage(thread_id: str, request: ScoutRequest, sid: str | None,) -> None:
     if sid is not None:
         try:
             await sio.enter_room(sid, _room(thread_id))
@@ -126,21 +128,23 @@ async def _run_stage(
     await _publish(sessions[thread_id])
     try:
         # Load provider configuration on the first run so docs and health remain available.
-        from .src.graph import graph
-        from .src.utils import prepare_initial_state
+        from .src.graph import get_graph
+
+        graph = get_graph()
 
         config = {"configurable": {"thread_id": thread_id}}
         if isinstance(request, StartScoutRequest):
             graph_input = prepare_initial_state(request.job_description.strip())
-            graph_input.update(
-                search_instructions=[], search_results=[], search_retries_remaining=2
-            )
+        elif isinstance(request, ReviewSearchPlanRequest):
+            graph_input = Command(resume=request.model_dump(mode="json", exclude={"thread_id"}))
         else:
             graph_input = Command(resume=request.answer.strip())
 
         await graph.ainvoke(graph_input, config=config)
         snapshot = await graph.aget_state(config)
         session = _read_graph_result(thread_id, snapshot)
+    except ScoutError as exc:
+        session = SessionResponse(thread_id=thread_id, status="error", error=str(exc))
     except Exception:
         logger.exception("Scout graph failed for thread %s", thread_id)
         session = SessionResponse(
@@ -153,9 +157,7 @@ async def _run_stage(
     await _publish(session)
 
 
-def _submit(
-    request: StartScoutRequest | ResumeClarificationRequest, sid: str | None = None
-) -> SessionResponse:
+def _submit(request: ScoutRequest, sid: str | None = None) -> SessionResponse:
     if isinstance(request, StartScoutRequest):
         if not request.job_description.strip():
             raise HTTPException(status_code=422, detail="Job description cannot be blank.")
@@ -164,6 +166,13 @@ def _submit(
             raise HTTPException(status_code=422, detail="Invalid thread ID.")
         if thread_id in sessions:
             raise HTTPException(status_code=409, detail="Scout session already exists.")
+    elif isinstance(request, ReviewSearchPlanRequest):
+        thread_id = request.thread_id
+        current = _get_session(thread_id)
+        if current.status != "plan_review_required":
+            raise HTTPException(status_code=409, detail="This session is not awaiting a search plan decision.")
+        if current.review_version != request.review_version:
+            raise HTTPException(status_code=409, detail="The search plan has changed. Review the latest proposal.")
     else:
         if not request.answer.strip():
             raise HTTPException(status_code=422, detail="Clarification answer cannot be blank.")
@@ -195,16 +204,17 @@ async def api_resume_scout(request: ResumeClarificationRequest) -> SessionRespon
     return _submit(request)
 
 
+@fastapi_app.post("/api/scout/plan-review", status_code=202)
+async def api_review_search_plan(request: ReviewSearchPlanRequest) -> SessionResponse:
+    return _submit(request)
+
+
 @fastapi_app.get("/api/scout/sessions/{thread_id}")
 async def api_get_session(thread_id: str) -> SessionResponse:
     return _get_session(thread_id)
 
 
-async def _socket_submit(
-    sid: str,
-    data: Any,
-    request_model: type[StartScoutRequest] | type[ResumeClarificationRequest],
-) -> dict[str, Any]:
+async def _socket_submit(sid: str, data: Any, request_model: type[ScoutRequest]) -> dict[str, Any]:
     try:
         request = request_model.model_validate(data)
         return _submit(request, sid).model_dump(mode="json")
@@ -227,6 +237,11 @@ async def handle_start_scout(sid: str, data: Any = None) -> dict[str, Any]:
 @sio.on("resume_clarification")
 async def handle_resume_clarification(sid: str, data: Any = None) -> dict[str, Any]:
     return await _socket_submit(sid, data, ResumeClarificationRequest)
+
+
+@sio.on("review_search_plan")
+async def handle_review_search_plan(sid: str, data: Any = None) -> dict[str, Any]:
+    return await _socket_submit(sid, data, ReviewSearchPlanRequest)
 
 
 @sio.on("subscribe_session")
