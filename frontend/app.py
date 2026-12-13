@@ -7,7 +7,7 @@ import streamlit as st
 
 API_BASE = os.getenv("SCOUT_API_URL", "http://127.0.0.1:8000").rstrip("/")
 API_TIMEOUT = (3, 8)
-SESSION_STATUSES = {"running", "clarification_required", "completed", "error"}
+SESSION_STATUSES = {"running", "clarification_required", "plan_review_required", "completed", "error"}
 
 
 class ScoutAPIError(Exception):
@@ -60,6 +60,12 @@ def submit_session(path: str, body: dict) -> dict:
         except ScoutAPIError:
             raise exc from None
         if path.endswith("/resume") and session["status"] == "clarification_required":
+            raise exc
+        if (
+            path.endswith("/plan-review")
+            and session["status"] == "plan_review_required"
+            and session.get("review_version") == body["review_version"]
+        ):
             raise exc
         return session
 
@@ -161,6 +167,54 @@ def clarification_form(session: dict) -> None:
     st.rerun()
 
 
+def review_plan_form(session: dict) -> None:
+    plan = session["search_plan"]
+    version = session["review_version"]
+    st.subheader("Review search plan")
+    st.write(f"{plan['location']} · {plan['work_mode']} · Last {plan['date_range_days']} days")
+    st.write(f"Posting target: {plan['target_postings']}")
+    if plan.get("seniority"):
+        st.write(f"Seniority: {plan['seniority']}")
+    if plan.get("required_skills"):
+        st.write("Required skills: " + ", ".join(plan["required_skills"]))
+    if plan.get("excluded_keywords"):
+        st.write("Excluded keywords: " + ", ".join(plan["excluded_keywords"]))
+    for query in plan["queries"]:
+        st.write(f"{query['priority'].capitalize()} query: {query['query']}")
+        st.caption(query["rationale"])
+    if plan.get("assumptions"):
+        st.caption(plan["assumptions"])
+
+    st.caption("Approval starts the search. If results are sparse, the scout may adjust query wording or extend the date window while keeping the approved filters.")
+    with st.form(f"plan_review_{version}", border=True):
+        feedback = st.text_area(
+            "What should change?",
+            placeholder="For example, add Business Intelligence Analyst or search the last 60 days.",
+            max_chars=4000,
+        ).strip()
+        approve = st.form_submit_button("Approve and search", type="primary")
+        revise = st.form_submit_button("Request changes")
+
+    if not (approve or revise):
+        return
+    if revise and not feedback:
+        st.error("Describe the changes you want before requesting a revision.")
+        return
+    try:
+        updated = submit_session(
+            "/api/scout/plan-review",
+            {
+                "thread_id": session["thread_id"], "review_version": version,
+                "action": "revise" if revise else "approve", "feedback": feedback if revise else None,
+            },
+        )
+    except ScoutAPIError as exc:
+        st.error(str(exc))
+        return
+    st.session_state.scout_session = updated
+    st.rerun()
+
+
 def show_brief(session: dict) -> None:
     markdown = session.get("market_brief_markdown")
     json_text = session.get("market_brief_json")
@@ -206,6 +260,8 @@ def main() -> None:
         poll_session()
     elif status == "clarification_required":
         clarification_form(session)
+    elif status == "plan_review_required":
+        review_plan_form(session)
     elif status == "completed":
         show_brief(session)
     else:
