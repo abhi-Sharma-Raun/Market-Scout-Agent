@@ -396,14 +396,7 @@ def calculate_demand(relevant_postings: list[dict],now: Optional[datetime] = Non
 # MERGE BATCH RESULTS AND CALCULATE MARKET METRICS
 # ============================================================
 
-def build_market_analysis(
-    postings: list,
-    batch_results: list[BatchAnalysis],
-    target_currency: str = "INR",
-    target_period: str = "annual",
-    currency_rates: Optional[dict] = None,
-    now: Optional[datetime] = None
-) -> MarketAnalysis:
+def build_market_analysis(postings: list, batch_results: list[BatchAnalysis], target_currency: str = "INR", target_period: str = "annual", currency_rates: Optional[dict] = None, now: Optional[datetime] = None) -> MarketAnalysis:
 
     currency_rates = currency_rates or {
         target_currency.upper(): 1.0

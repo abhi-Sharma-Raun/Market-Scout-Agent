@@ -2,7 +2,7 @@
 
 ## Hiring request
 
-The brief records a request for a Software Engineer in New York, USA. The agent needed to clarify the experience level and work arrangement. This description is reconstructed from the brief.
+The hiring request is- Software Engineer in New York. The agent needed to clarify the experience level and work arrangement.
 
 ## Clarification pause
 

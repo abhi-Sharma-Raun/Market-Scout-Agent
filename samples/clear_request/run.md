@@ -2,7 +2,7 @@
 
 ## Hiring request
 
-The brief records a request for a mid-level Data Analyst in Bangalore, India, with 2–4 years of experience and any work arrangement. This description is reconstructed from the brief's search assumptions.
+The hiring request is- mid-level Data Analyst in Bangalore, India, with 2–4 years of experience and any work arrangement.
 
 ## Clarification and search-plan review
 
