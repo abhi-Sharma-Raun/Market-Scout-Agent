@@ -5,10 +5,11 @@ import statistics
 from collections import Counter
 from datetime import datetime, date, timezone
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 from typing import Any, Optional
 from langchain_core.exceptions import OutputParserException
 from langchain_core.prompts import ChatPromptTemplate
-from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief, MarketRecommendations
+from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief, MarketRecommendations, PostingEvidence
 from .prompts.job_results_analysis_prompt import BATCH_ANALYSIS_SYSTEM_PROMPT, MARKET_BRIEF_SYSTEM_PROMPT
 
 
@@ -146,6 +147,9 @@ async def analyze_all_batches(postings: list, hiring_requirements: dict, llm, ba
                 get_value(job, "description", default="") or ""
             )[:5000],
             "seniority": get_value(job, "seniority"),
+            "experience_years_min": get_value(job, "experience_years_min"),
+            "experience_years_max": get_value(job, "experience_years_max"),
+            "experience_text": get_value(job, "experience_text"),
             "employment_type": get_value(
                 job, "employment_type"
             ),
@@ -220,6 +224,35 @@ def normalize_salary(amount: float, source_currency: str, source_period: str, ta
     return result
 
 
+
+def has_salary_disclosure(job: dict) -> bool:
+    return (
+        job.get("salary_min") is not None
+        or job.get("salary_max") is not None
+        or bool((job.get("salary_text") or "").strip())
+    )
+
+
+def normalized_salary_bounds(job: dict, currency: str, period: str, rates: dict) -> tuple[float, float] | None:
+    salary_min, salary_max = job.get("salary_min"), job.get("salary_max")
+    source_currency = get_value(job, "salary_currency", "currency")
+    source_period = get_value(job, "salary_period", "pay_period")
+    if not source_currency or not source_period or (salary_min is None and salary_max is None):
+        return None
+    try:
+        low = float(salary_min if salary_min is not None else salary_max)
+        high = float(salary_max if salary_max is not None else salary_min)
+        if not 0 <= low <= high:
+            return None
+        low = normalize_salary(low, source_currency, source_period, currency, period, rates)
+        high = normalize_salary(high, source_currency, source_period, currency, period, rates)
+        if low is not None and high is not None and math.isfinite(low) and math.isfinite(high):
+            return low, high
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def calculate_compensation(relevant_postings: list[dict], target_currency: str, target_period: str, currency_rates: dict) -> CompensationMetrics:
 
     salary_midpoints = []
@@ -228,39 +261,16 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
     excluded_count = 0
 
     for job in relevant_postings:
-        salary_min = get_value(job, "salary_min")
-        salary_max = get_value(job, "salary_max")
-        if salary_min is None and salary_max is None:
+        if not has_salary_disclosure(job):
             continue
-
         disclosed_count += 1
-        currency = get_value(job, "salary_currency", "currency")
-        period = get_value(job, "salary_period", "pay_period")
-        if not currency or not period:
+        bounds = normalized_salary_bounds(job, target_currency, target_period, currency_rates)
+        if bounds is None:
             excluded_count += 1
             continue
-
-        try:
-            low = float(salary_min if salary_min is not None else salary_max)
-            high = float(salary_max if salary_max is not None else salary_min)
-            if not math.isfinite(low) or not math.isfinite(high) or low < 0 or high < 0 or low > high:
-                excluded_count += 1
-                continue
-
-            normalized_low = normalize_salary(low, currency, period, target_currency, target_period, currency_rates)
-            normalized_high = normalize_salary(high, currency, period,target_currency, target_period, currency_rates)
-
-            if normalized_low is None or normalized_high is None:
-                excluded_count += 1
-                continue
-
-            midpoint = (normalized_low + normalized_high) / 2
-
-            salary_midpoints.append(midpoint)
-            all_salary_bounds.extend([normalized_low, normalized_high])
-
-        except (ValueError, TypeError):
-            excluded_count += 1
+        low, high = bounds
+        salary_midpoints.append((low + high) / 2)
+        all_salary_bounds.extend(bounds)
 
     if salary_midpoints:
 
@@ -298,11 +308,19 @@ def calculate_compensation(relevant_postings: list[dict], target_currency: str, 
 # SKILL AGGREGATION
 # ============================================================
 
+
+SKILL_ALIASES = {"postgres": "PostgreSQL", "postgresql": "PostgreSQL", "js": "JavaScript", "javascript": "JavaScript"}
+
+
+def canonical_skill(value: str) -> str:
+    label = " ".join(value.split())
+    return SKILL_ALIASES.get(label.casefold(), label)
+
+
 def aggregate_skills(relevant_job_ids: set[str], batch_results: list[BatchAnalysis]) -> list[SkillMetric]:
 
     skill_counts = Counter()
     names = {}
-    aliases = {"postgres": "PostgreSQL", "postgresql": "PostgreSQL", "js": "JavaScript", "javascript": "JavaScript"}
     for batch in batch_results:
         for job_result in batch.jobs:
             if job_result.job_id not in relevant_job_ids:
@@ -310,10 +328,9 @@ def aggregate_skills(relevant_job_ids: set[str], batch_results: list[BatchAnalys
             # Count each skill only once per posting.
             unique_skills = set()
             for skill in job_result.skills:
-                label = " ".join(skill.split())
-                if not label:
+                canonical = canonical_skill(skill)
+                if not canonical:
                     continue
-                canonical = aliases.get(label.casefold(), label)
                 key = canonical.casefold()
                 names.setdefault(key, canonical)
                 unique_skills.add(key)
@@ -331,22 +348,29 @@ def aggregate_skills(relevant_job_ids: set[str], batch_results: list[BatchAnalys
 # DEMAND AGGREGATION
 # ============================================================
 
+
+def posting_age_days(job: dict, now: datetime) -> float | None:
+    posted_at = parse_date(get_value(job, "posted_date", "posted_at", "created", "date_posted"))
+    if posted_at is None:
+        return None
+    return (now - posted_at).total_seconds() / 86400
+
+
 def calculate_demand(relevant_postings: list[dict],now: Optional[datetime] = None) -> DemandMetrics:
 
     now = now or datetime.now(timezone.utc)
     recent_7, recent_30, recent_90, undated = 0, 0, 0, 0
     employer_counts = Counter()
     for job in relevant_postings:
-        company = get_value(job,"company",default="Unknown")
+        company = (job.get("company") or "").strip()
         if company:
-            employer_counts[str(company).strip()] += 1
-        posted_at = parse_date(get_value(job,"posted_date","posted_at","created","date_posted"))
+            employer_counts[company] += 1
+        age_days = posting_age_days(job, now)
 
-        if posted_at is None:
+        if age_days is None:
             undated += 1
             continue
 
-        age_days = (now - posted_at).total_seconds() / 86400
         if age_days < 0:
             continue
         if age_days <= 7:
@@ -397,7 +421,8 @@ def build_market_analysis(
             if item.is_relevant:
                 relevant_job_ids.add(item.job_id)
 
-    relevant_postings = [jobs_by_id[job_id] for job_id in relevant_job_ids if job_id in jobs_by_id]
+    relevant_job_ids.intersection_update(jobs_by_id)
+    relevant_postings = [job for job_id, job in jobs_by_id.items() if job_id in relevant_job_ids]
     demand = calculate_demand(relevant_postings, now=now)
     compensation = calculate_compensation(relevant_postings, target_currency=target_currency, target_period=target_period, currency_rates=currency_rates)
 
@@ -407,8 +432,12 @@ def build_market_analysis(
         limitations.append("No relevant postings were identified.")
     if demand.undated_postings:
         limitations.append(f"{demand.undated_postings} postings have no usable posting date.")
-    if compensation.disclosed_postings == 0:
-        limitations.append("No salary observations could be normalized.")
+    if relevant_postings and compensation.disclosed_postings == 0:
+        limitations.append("No observed salary information was available in the retrieved relevant listings.")
+    elif compensation.disclosed_postings and not compensation.sample_count:
+        limitations.append("Reported salary information was available, but no salary observations could be normalized.")
+    if any(not (job.get("company") or "").strip() for job in relevant_postings):
+        limitations.append("Listings with unnamed employers were excluded from employer rankings.")
     if compensation.excluded_postings:
         limitations.append(f"{compensation.excluded_postings} postings contained salary data that could not be normalized.")
 
@@ -503,6 +532,79 @@ def validate_insight_evidence(brief: MarketBrief, analysis: MarketAnalysis) -> N
         brief.recommendations.salary_band = "Insufficient normalized salary data to recommend a range."
 
 
+
+def attach_posting_evidence(
+    brief: MarketBrief,
+    analysis: MarketAnalysis,
+    postings: list,
+    batches: list[BatchAnalysis],
+    *,
+    now: datetime,
+    currency_rates: dict | None = None,
+) -> None:
+    relevant_ids = set(analysis.relevant_job_ids)
+    relevant = {}
+    for index, posting in enumerate(postings):
+        job = to_dict(posting)
+        job_id = get_job_id(job, index)
+        if job_id in relevant_ids:
+            relevant[job_id] = job
+    skills_by_id = {
+        result.job_id: {canonical_skill(skill).casefold() for skill in result.skills}
+        for batch in batches for result in batch.jobs
+        if result.job_id in relevant
+    }
+    compensation = analysis.compensation
+    rates = currency_rates or {}
+    for insight in brief.insights:
+        metric = insight.evidence_metric
+        label = insight.evidence_label or ""
+        examples = []
+        for job_id, job in relevant.items():
+            if metric == "skill":
+                matches = label.casefold() in skills_by_id.get(job_id, set())
+            elif metric == "employer":
+                matches = (job.get("company") or "").strip() == label
+            elif metric == "salary_disclosures":
+                matches = has_salary_disclosure(job)
+            elif metric == "normalized_salaries":
+                matches = normalized_salary_bounds(job, compensation.currency, compensation.period, rates) is not None
+            elif metric.startswith("recent_"):
+                age = posting_age_days(job, now)
+                matches = age is not None and 0 <= age <= int(metric.split("_")[1])
+            else:
+                matches = True
+            if not matches:
+                continue
+            url = job.get("job_url")
+            if url:
+                try:
+                    parsed = urlsplit(url)
+                    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                        url = None
+                except ValueError:
+                    url = None
+            examples.append(PostingEvidence(
+                job_id=job_id,
+                title=job.get("title") or "Untitled posting",
+                company=job.get("company"),
+                source=job.get("source") or "Unknown",
+                job_url=url or None,
+            ))
+            if len(examples) == 3:
+                break
+        insight.posting_evidence = examples
+
+
+def format_posting_reference(posting: PostingEvidence) -> str:
+    label = " ".join(f"{posting.title} ({posting.source}, ID {posting.job_id})".split())
+    escaped = re.sub(r"([\\`*_{}\[\]<>])", r"\\\1", label)
+    if not posting.job_url:
+        return escaped
+    url = quote(posting.job_url, safe=":/?&=+#%@;,$!~*'[]-._")
+    return f"[{escaped}]({url})"
+
+
 def insufficient_evidence_brief(hiring_requirements: dict) -> MarketBrief:
     return MarketBrief(
         summary="The search found no postings that could support a market assessment. "
@@ -553,7 +655,7 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
     else:
         lines.append("- Insufficient normalized salary data.")
 
-    lines.append("\n## Most Requested Skills\n")
+    lines.append("\n## Skills Mentioned in Relevant Listings\n")
     for skill in analysis.skills[:15]:
         lines.append(f"- {skill.skill}: {skill.posting_count} postings ({skill.percentage}%)")
 
@@ -564,7 +666,12 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
         metric = insight.evidence_metric.replace("_", " ")
         label = f" ({insight.evidence_label})" if insight.evidence_label else ""
         lines.append(f"- Evidence: {insight.evidence_count} postings from {metric}{label}")
-        lines.append(insight.explanation + "\n")
+        lines.append(insight.explanation)
+        if insight.posting_evidence:
+            lines.append("- Example listings: " + "; ".join(
+                format_posting_reference(posting) for posting in insight.posting_evidence
+            ))
+        lines.append("")
 
     lines.append("\n## Recommendations\n")
     lines.append(f"- Suggested job title: {brief.recommendations.suggested_job_title}")
@@ -575,8 +682,9 @@ def format_market_brief_markdown(brief: MarketBrief, analysis: MarketAnalysis) -
     if brief.hiring_outlook is None:
         lines.append("Insufficient evidence to assess hiring difficulty.")
     else:
-        lines.append(f"**{brief.hiring_outlook.category}**")
+        lines.append(f"**{brief.hiring_outlook.category}** (Low confidence)")
         lines.append(brief.hiring_outlook.reason)
+        lines.append("This outlook reflects posting activity in the retrieved sample. Candidate supply and time-to-fill were not measured.")
     lines.append("\n## Run Notes\n")
     for note in brief.run_notes:
         lines.append(f"- {note}")
@@ -608,16 +716,22 @@ async def analyze_market(postings: list,hiring_requirements: dict,llm_batch, llm
     batch_results = await analyze_all_batches(postings=postings, hiring_requirements=hiring_requirements, llm=llm_batch, batch_size=batch_size)
 
     # Step 2: Aggregate deterministic metrics.
+    reference_time = datetime.now(timezone.utc)
     market_analysis = build_market_analysis(
         postings=postings,
         batch_results=batch_results,
         target_currency=target_currency,
         target_period=target_period,
-        currency_rates=currency_rates
+        currency_rates=currency_rates,
+        now=reference_time,
     )
 
     # Step 3: Generate final brief.
     market_brief = await generate_market_brief(hiring_requirements=hiring_requirements, market_analysis=market_analysis, llm=llm_market, questions_and_answers=questions_and_answers)
+
+    attach_posting_evidence(
+        brief, market_analysis, postings, batch_results, now=reference_time, currency_rates=currency_rates
+    )
 
     # Step 4: Generate both output formats.
     json_output = market_brief.model_dump_json(indent=2)

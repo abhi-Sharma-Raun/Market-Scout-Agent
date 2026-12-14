@@ -162,9 +162,7 @@ def _adzuna_posting(job: dict, country: str, query: str) -> schemas.JobPosting:
 
 
 def adzuna_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
-    ordered_queries = sorted(search_plan.queries, key=lambda query: query.priority != "primary")
-    query_texts = (item.query.strip() or item.target_role.strip() for item in ordered_queries)
-    active_queries = list(dict.fromkeys(filter(None, query_texts)))
+    active_queries = search_terms(search_plan, "adzuna")
     if not active_queries:
         return []
     if not settings.adzuna_app_id or not settings.adzuna_app_key:
@@ -205,24 +203,45 @@ def adzuna_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
     return list(postings.values())
 
 
+def search_terms(plan: schemas.SearchPlan, provider: str) -> tuple[str, ...]:
+    if provider == "jobspipe":
+        return tuple(dict.fromkeys(
+            query.target_role.strip() for query in plan.queries if query.target_role.strip()
+        ))
+    return tuple(dict.fromkeys(
+        query.query.strip() or query.target_role.strip()
+        for query in sorted(plan.queries, key=lambda query: query.priority != "primary")
+        if query.query.strip() or query.target_role.strip()
+    ))
+
+
 def jobspipe_search(search_plan: schemas.SearchPlan) -> list[schemas.JobPosting]:
-    titles = list(dict.fromkeys(query.target_role.strip() for query in search_plan.queries if query.target_role.strip()))
+    titles = search_terms(search_plan, "jobspipe")
     if not titles:
         return []
     if not settings.jobspipe_api_key:
         raise SearchConfigurationError("Set JOBSPIPE_API_KEY to use JobsPipe.")
     filters = {
-        "job_title_or": titles,
+        "job_title_or": list(titles),
         "posted_at_max_age_days": search_plan.date_range_days,
         "limit": min(100, search_plan.target_postings),
     }
+    exclusions = list(dict.fromkeys(term.strip() for term in search_plan.excluded_keywords or [] if term.strip()))
+    if exclusions:
+        filters["job_title_not"] = exclusions
     location = search_plan.location.strip()
     country = _country_code(location) if search_plan.location_scope == "country" else None
     if search_plan.location_scope == "country" and len(location) == 2 and location.isascii() and location.isalpha():
         country = country or location
+    if search_plan.location_scope != "country":
+        locality, separator, suffix = location.rpartition(",")
+        if separator:
+            country = COUNTRY_NAMES.get(suffix.strip().casefold())
+            if country and locality.strip():
+                location = locality.strip()
     if country:
         filters["job_country_code_or"] = [country.upper()]
-    elif location:
+    if location and (not country or search_plan.location_scope != "country"):
         filters["job_location_or"] = [location]
 
     work_arrangement = {
@@ -266,9 +285,11 @@ def _jobspipe_posting(job: dict) -> schemas.JobPosting:
         elif job.get("remote") is True:
             work_mode = "remote only"
 
-    has_observed_salary = job.get("salary_type") != "estimated" and (
-        job.get("min_annual_salary") is not None or job.get("max_annual_salary") is not None
-    )
+    observed = job.get("salary_type") != "estimated"
+    salary_min = job.get("min_annual_salary") if observed else None
+    salary_max = job.get("max_annual_salary") if observed else None
+    salary_text = job.get("salary_string") if observed else None
+    has_numeric_salary = salary_min is not None or salary_max is not None
     employment_type = ", ".join(job.get("employment_statuses") or []) or job.get("employment")
     return schemas.JobPosting(
         job_id=str(job["id"]),
@@ -278,11 +299,16 @@ def _jobspipe_posting(job: dict) -> schemas.JobPosting:
         description=job.get("description"),
         employment_type=employment_type,
         seniority=job.get("seniority"),
+        experience_years_min=job.get("experience_years_min"),
+        experience_years_max=job.get("experience_years_max"),
+        experience_text=job.get("experience_text"),
         work_mode=work_mode,
-        salary_min=job.get("min_annual_salary") if has_observed_salary else None,
-        salary_max=job.get("max_annual_salary") if has_observed_salary else None,
-        currency=job.get("salary_currency") if has_observed_salary else None,
-        salary_period="annual" if has_observed_salary else None,
+        salary_min=salary_min,
+        salary_max=salary_max,
+        salary_text=salary_text,
+        salary_source=job.get("salary_source") if has_numeric_salary or salary_text else None,
+        currency=job.get("salary_currency") if has_numeric_salary else None,
+        salary_period="annual" if has_numeric_salary else None,
         posted_date=job.get("date_posted"),
         job_url=job.get("source_url") or job.get("url") or source.get("url"),
         source=source.get("provider") or "jobspipe",

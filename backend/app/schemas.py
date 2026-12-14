@@ -22,6 +22,7 @@ class SessionResponse(BaseModel):
     thread_id: str
     status: Literal["running", "clarification_required", "plan_review_required", "completed", "error"]
     search_plan: Optional[SearchPlan] = None
+    search_provider: Optional[Literal["jobspipe", "adzuna"]] = None
     review_version: Optional[int] = None
     questions: list[str] = Field(default_factory=list)
     market_brief: Optional[dict[str, Any]] = None

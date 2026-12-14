@@ -171,6 +171,7 @@ def review_plan_form(session: dict) -> None:
     plan = session["search_plan"]
     version = session["review_version"]
     st.subheader("Review search plan")
+    provider = session.get("search_provider")
     st.write(f"{plan['location']} · {plan['work_mode']} · Last {plan['date_range_days']} days")
     st.write(f"Posting target: {plan['target_postings']}")
     if plan.get("seniority"):
@@ -178,14 +179,18 @@ def review_plan_form(session: dict) -> None:
     if plan.get("required_skills"):
         st.write("Required skills: " + ", ".join(plan["required_skills"]))
     if plan.get("excluded_keywords"):
-        st.write("Excluded keywords: " + ", ".join(plan["excluded_keywords"]))
+        label = "Excluded job title terms" if provider == "jobspipe" else "Excluded keywords"
+        st.write(f"{label}: " + ", ".join(plan["excluded_keywords"]))
     for query in plan["queries"]:
-        st.write(f"{query['priority'].capitalize()} query: {query['query']}")
+        term = query["target_role"] if provider == "jobspipe" else query["query"]
+        st.write(f"{query['priority'].capitalize()} query: {term}")
         st.caption(query["rationale"])
     if plan.get("assumptions"):
         st.caption(plan["assumptions"])
 
-    st.caption("Approval starts the search. If results are sparse, the scout may adjust query wording or extend the date window while keeping the approved filters.")
+    if provider == "jobspipe":
+        st.caption("JobsPipe searches these job titles. Experience and required skills are checked against the returned listings.")
+    st.caption("Approval starts the search. If results are sparse, the scout may adjust the search terms or extend the date window while keeping the approved filters.")
     with st.form(f"plan_review_{version}", border=True):
         feedback = st.text_area(
             "What should change?",

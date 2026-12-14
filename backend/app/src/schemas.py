@@ -83,12 +83,17 @@ class JobPosting(BaseModel):
     employment_type: Optional[str] = Field(default=None, description="Employment schedule or status, such as full-time.")
     contract_type: Optional[str] = Field(default=None, description="Contract basis, such as permanent or fixed-term.")
     seniority: Optional[str] = Field(default=None, description="Seniority supplied by the provider, if known.")
+    experience_years_min: Optional[int] = Field(default=None, description="Minimum experience explicitly stated in the posting.")
+    experience_years_max: Optional[int] = Field(default=None, description="Upper end of the stated experience range, if available.")
+    experience_text: Optional[str] = Field(default=None, description="Posting excerpt supporting the experience requirement.")
     work_mode: Optional[Literal["hybrid", "on-site only", "remote only"]] = Field(
         default=None, description="Reported work arrangement. Use null when the arrangement is unknown."
     )
     salary_min: Optional[float] = Field(default=None, description="Lower bound of the reported pay range.")
     salary_max: Optional[float] = Field(default=None, description="Upper bound of the reported pay range.")
     currency: Optional[str] = Field(default=None, description="ISO 4217 code for the salary bounds, if known.")
+    salary_text: Optional[str] = Field(default=None, description="Observed salary text from the listing, if available.")
+    salary_source: Optional[str] = Field(default=None, description="Whether pay was provided as structured data or parsed from the listing.")
     salary_period: Optional[str] = Field(default=None, description="Pay period of the salary bounds, if known.")
     posted_date: Optional[str] = Field(default=None, description="Posting date or timestamp supplied by the provider.")
     job_url: Optional[str] = Field(default=None, description="Provider-supplied link to the listing.")
@@ -144,8 +149,8 @@ class DemandMetrics(BaseModel):
 class CompensationMetrics(BaseModel):
     currency: str = Field(description="ISO 4217 currency code used for the normalized compensation figures.")
     period: str = Field(description="Pay period used for the normalized figures, such as annual.")
-    disclosed_postings: int = Field(description="Number of relevant postings disclosing a salary bound.")
-    disclosure_rate: float = Field(description="Percentage of relevant postings disclosing a salary bound.")
+    disclosed_postings: int = Field(description="Number of relevant postings with observed salary text or a salary bound.")
+    disclosure_rate: float = Field(description="Percentage of relevant postings with observed salary text or a salary bound.")
     excluded_postings: int = Field(description="Number of relevant postings whose reported salary could not be normalized.")
     observed_min: Optional[float] = Field(default=None, description="Lowest normalized salary bound in the sample.")
     observed_max: Optional[float] = Field(default=None, description="Highest normalized salary bound in the sample.")
@@ -171,6 +176,14 @@ class MarketAnalysis(BaseModel):
     data_limitations: list[str] = Field(default_factory=list, description="Data limitations affecting the analysis.")
 
 
+class PostingEvidence(BaseModel):
+    job_id: str = Field(description="Identifier of a posting that contributes to the insight.")
+    title: str = Field(description="Job title as listed.")
+    company: Optional[str] = Field(default=None, description="Hiring company name, if available.")
+    source: str = Field(description="Original job board or listing source.")
+    job_url: Optional[str] = Field(default=None, description="Listing URL, when one is available.")
+
+
 class MarketInsight(BaseModel):
     finding: str = Field(description="One evidence-backed observation about demand, compensation, employers, or skills.")
     confidence: Literal["High", "Medium", "Low"] = Field(
@@ -184,6 +197,7 @@ class MarketInsight(BaseModel):
         default=None, description="Exact employer or skill name for employer or skill evidence. Use null otherwise."
     )
     explanation: str = Field(description="Explain how the supplied evidence supports the finding and what limits it.")
+    posting_evidence: list[PostingEvidence] = Field(default_factory=list, description="Leave empty. The application supplies verified posting examples.")
 
 
 class MarketRecommendations(BaseModel):
@@ -198,7 +212,8 @@ class HiringOutlook(BaseModel):
     category: Literal["Favourable", "Competitive", "Hard to fill"] = Field(
         description="Overall hiring outlook supported by the available market evidence."
     )
-    reason: str = Field(description="One sentence explaining the outlook using the supplied evidence.")
+    reason: str = Field(description="One sentence explaining the provisional outlook using the supplied evidence.")
+    confidence: Literal["Low"] = Field(default="Low", description="Posting-only hiring outlooks have low confidence.")
 
 
 class MarketBrief(BaseModel):

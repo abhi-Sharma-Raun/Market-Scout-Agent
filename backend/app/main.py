@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, ValidationError
 
+from .config import settings
 from .schemas import ReviewSearchPlanRequest, ResumeClarificationRequest, SessionResponse, StartScoutRequest
 from .src.utils import ScoutError, prepare_initial_state
 
@@ -84,7 +85,13 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
             value = item.value
             if isinstance(value, dict):
                 if value.get("kind") == "search_plan_review":
-                    return SessionResponse(thread_id=thread_id, status="plan_review_required", search_plan=value["search_plan"], review_version=value["review_version"])
+                    return SessionResponse(
+                        thread_id=thread_id,
+                        status="plan_review_required",
+                        search_plan=value["search_plan"],
+                        search_provider=settings.job_search_provider,
+                        review_version=value["review_version"],
+                    )
                 value = value.get("questions")
             prompts = value if isinstance(value, list) else [value]
             questions.extend(
@@ -92,7 +99,9 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
             )
         if not questions:
             raise RuntimeError("The graph paused without returning clarification questions.")
-        return SessionResponse(thread_id=thread_id, status="clarification_required", questions=questions)
+        return SessionResponse(
+            thread_id=thread_id, status="clarification_required", questions=questions
+        )
 
     values = snapshot.values
     if snapshot.next or values.get("market_brief") is None:
@@ -118,7 +127,11 @@ async def _publish(session: SessionResponse) -> None:
         logger.exception("Could not publish scout session %s", session.thread_id)
 
 
-async def _run_stage(thread_id: str, request: ScoutRequest, sid: str | None,) -> None:
+async def _run_stage(
+    thread_id: str,
+    request: ScoutRequest,
+    sid: str | None,
+) -> None:
     if sid is not None:
         try:
             await sio.enter_room(sid, _room(thread_id))
@@ -157,7 +170,9 @@ async def _run_stage(thread_id: str, request: ScoutRequest, sid: str | None,) ->
     await _publish(session)
 
 
-def _submit(request: ScoutRequest, sid: str | None = None) -> SessionResponse:
+def _submit(
+    request: ScoutRequest, sid: str | None = None
+) -> SessionResponse:
     if isinstance(request, StartScoutRequest):
         if not request.job_description.strip():
             raise HTTPException(status_code=422, detail="Job description cannot be blank.")
@@ -214,7 +229,11 @@ async def api_get_session(thread_id: str) -> SessionResponse:
     return _get_session(thread_id)
 
 
-async def _socket_submit(sid: str, data: Any, request_model: type[ScoutRequest]) -> dict[str, Any]:
+async def _socket_submit(
+    sid: str,
+    data: Any,
+    request_model: type[ScoutRequest],
+) -> dict[str, Any]:
     try:
         request = request_model.model_validate(data)
         return _submit(request, sid).model_dump(mode="json")

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from functools import lru_cache
+from datetime import datetime, timezone
 from typing import Literal, TypedDict
 
 from langchain_core.exceptions import OutputParserException
@@ -16,6 +17,7 @@ from ..config import settings
 from . import schemas, utils
 from .job_search_results_analysis import (
     analyze_all_batches,
+    attach_posting_evidence,
     build_market_analysis,
     generate_market_brief,
     insufficient_evidence_brief,
@@ -149,7 +151,7 @@ def effective_requirements(state: State) -> dict:
     return info
 
 
-def make_planning_node(llm, search_jobs, *, broaden=False):
+def make_planning_node(llm, search_jobs, provider, *, broaden=False):
     bound_model = llm.bind_tools([search_jobs], tool_choice=search_jobs.name)
 
     async def plan_search(state: State):
@@ -159,6 +161,7 @@ def make_planning_node(llm, search_jobs, *, broaden=False):
         context = {
             "hiring_requirements": info.model_dump(),
             "defaults": DEFAULT_SEARCH_CONFIG,
+            "provider": provider,
             "previous_proposal": reviews[-1]["plan"].model_dump() if reviews else None,
             "review_feedback": reviews[-1]["feedback"] if reviews else None,
         }
@@ -170,7 +173,7 @@ def make_planning_node(llm, search_jobs, *, broaden=False):
                 latest_plan=state["search_plan"].model_dump(),
                 max_date_range_days=max(90, approved.date_range_days),
                 attempts=[{
-                    "queries": [query.query for query in entry["plan"].queries],
+                    "queries": utils.search_terms(entry["plan"], provider),
                     "retrieved": entry["retrieved"],
                     "new_postings": entry["new_postings"],
                     "error": entry["error"],
@@ -198,11 +201,12 @@ def make_planning_node(llm, search_jobs, *, broaden=False):
                         raise ValueError("Preserve the approved filters and posting target.")
                     if not approved.date_range_days <= plan.date_range_days <= context["max_date_range_days"]:
                         raise ValueError("Keep the date range within the authorized window.")
-                    current = state["search_plan"]
-                    terms = {(query.target_role.casefold().strip(), query.query.casefold().strip()) for query in plan.queries}
-                    previous_terms = {(query.target_role.casefold().strip(), query.query.casefold().strip()) for query in current.queries}
-                    if plan.date_range_days == current.date_range_days and terms == previous_terms:
-                        raise ValueError("Change the query terms or date window to make a new search useful.")
+                    terms = {term.casefold() for term in utils.search_terms(plan, provider)}
+                    for entry in state["search_attempts"]:
+                        previous = entry["plan"]
+                        previous_terms = {term.casefold() for term in utils.search_terms(previous, provider)}
+                        if plan.date_range_days == previous.date_range_days and terms == previous_terms:
+                            raise ValueError("Change the effective provider search terms or date window instead of repeating a search.")
             except (ValueError, OutputParserException) as error:
                 messages.append(HumanMessage(content=f"The proposal was invalid. {error} Submit a corrected tool call."))
                 continue
@@ -237,7 +241,9 @@ def make_execute_search_node(search_jobs):
             error = str(exc)
         return {
             "search_results": list(accumulated.values()),
-            "search_attempts": [*attempts, {"plan": plan, "retrieved": retrieved, "new_postings": len(accumulated) - before, "error": error,}]
+            "search_attempts": [*attempts, {
+                "plan": plan, "retrieved": retrieved, "new_postings": len(accumulated) - before, "error": error,
+            }],
         }
 
     return execute_search
@@ -273,7 +279,7 @@ def search_results_router(state: State):
     return "write_brief"
 
 
-def make_write_brief_node(llm):
+def make_write_brief_node(llm, provider):
     writer = llm.with_structured_output(schemas.MarketBrief, method="json_schema")
 
     async def write_brief(state: State):
@@ -284,15 +290,23 @@ def make_write_brief_node(llm):
         approved = state["approved_search_plan"]
         currency = requirements.get("currency") or utils.market_currency(approved) or "INR"
         currency = currency.upper()
+        reference_time = datetime.now(timezone.utc)
         analysis = build_market_analysis(
             state["search_results"], state["batch_results"],
-            target_currency=currency, currency_rates={currency: 1.0},
+            target_currency=currency, currency_rates={currency: 1.0}, now=reference_time,
         )
         notes = [
             f"Analyzed {analysis.total_analyzed_postings} unique postings across {len(attempts)} search attempts.",
+            f"Search provider: {provider}. Posting counts reflect the retrieved sample.",
             f"Proposed plans reviewed: {len(state['search_plan_reviews'])}.",
         ]
-        notes.extend(f"Search attempt {i}: {entry['error']}" for i, entry in enumerate(attempts, 1) if entry["error"])
+        for i, entry in enumerate(attempts, 1):
+            notes.append(
+                f"Search attempt {i} ({entry['plan'].date_range_days}-day window): "
+                f"{entry['retrieved']} retrieved, {entry['new_postings']} new."
+            )
+            if entry["error"]:
+                notes.append(f"Search attempt {i}: {entry['error']}")
         notes.extend(
             f"Hiring clarification: {' / '.join(item['questions'])} Answer: {item['answer']}"
             for item in state.get("clarifications", [])
@@ -317,7 +331,10 @@ def make_write_brief_node(llm):
             brief = await generate_market_brief(
                 requirements, analysis, writer, questions_and_answers=state.get("clarifications", []),
             )
-        brief = brief.model_copy(update={"run_notes": [*notes, *brief.run_notes]})
+        attach_posting_evidence(
+            brief, analysis, state["search_results"], state["batch_results"], now=reference_time
+        )
+        brief = brief.model_copy(update={"run_notes": list(dict.fromkeys([*notes, *brief.run_notes]))})
         return {
             "market_analysis": analysis.model_dump(mode="json"),
             "market_brief": brief.model_dump(mode="json"),
@@ -330,15 +347,16 @@ def make_write_brief_node(llm):
 
 def build_graph(llm1, llm2, llm3, job_client, checkpointer):
     search_jobs = make_search_tool(job_client)
+    provider = job_client.search_api
     builder = StateGraph(State)
     builder.add_node("assess_clarity", make_assess_clarity_node(llm1))
     builder.add_node("clarify_request", clarify_request)
-    builder.add_node("propose_plan", make_planning_node(llm2, search_jobs))
+    builder.add_node("propose_plan", make_planning_node(llm2, search_jobs, provider))
     builder.add_node("review_plan", review_search_plan)
-    builder.add_node("broaden_search", make_planning_node(llm2, search_jobs, broaden=True))
+    builder.add_node("broaden_search", make_planning_node(llm2, search_jobs, provider, broaden=True))
     builder.add_node("execute_search", make_execute_search_node(search_jobs))
     builder.add_node("assess_relevance", make_assess_relevance_node(llm3))
-    builder.add_node("write_brief", make_write_brief_node(llm3))
+    builder.add_node("write_brief", make_write_brief_node(llm3, provider))
     builder.add_edge(START, "assess_clarity")
     builder.add_conditional_edges(
         "assess_clarity", lambda state: "propose_plan" if state["clarity"].is_desc_clear else "clarify_request",
@@ -372,7 +390,10 @@ def new_checkpointer():
 @lru_cache(maxsize=1)
 def get_graph():
     models = [
-        ChatGoogleGenerativeAI(model=settings.gemini_model, api_key=key, max_retries=2, temperature=0.01, thinking_level=level)
+        ChatGoogleGenerativeAI(
+            model=settings.gemini_model, api_key=key, max_retries=2,
+            temperature=0.01, thinking_level=level,
+        )
         for key, level in (
             (settings.gemini_api_key1, "low"),
             (settings.gemini_api_key2, "medium"),
