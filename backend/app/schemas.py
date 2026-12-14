@@ -11,7 +11,7 @@ class StartScoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     job_description: str = Field(..., min_length=1, description="Hiring request text")
-    thread_id: Optional[str] = Field(default=None, description="Optional existing thread ID")
+    thread_id: Optional[str] = Field(default=None, description="Optional client-generated ID for a new hiring request")
     search_provider: SearchProvider | None = None
     gemini_api_key: SecretStr | None = Field(default=None, exclude=True)
     jobspipe_api_key: SecretStr | None = Field(default=None, exclude=True)
@@ -42,6 +42,7 @@ class ResumeClarificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     thread_id: str = Field(..., min_length=1)
+    interrupt_id: str = Field(min_length=1, max_length=128)
     answer: str = Field(..., min_length=1, description="User answer to clarifying questions")
 
 
@@ -49,6 +50,7 @@ class ReviewSearchPlanRequest(SearchPlanDecision):
     model_config = ConfigDict(extra="forbid")
 
     thread_id: str = Field(min_length=1)
+    interrupt_id: str = Field(min_length=1, max_length=128)
 
 
 class SessionResponse(BaseModel):
@@ -57,6 +59,7 @@ class SessionResponse(BaseModel):
     search_plan: Optional[SearchPlan] = None
     search_provider: Optional[SearchProvider] = None
     review_version: Optional[int] = None
+    interrupt_id: str | None = None
     questions: list[str] = Field(default_factory=list)
     market_brief: Optional[dict[str, Any]] = None
     market_brief_markdown: Optional[str] = None

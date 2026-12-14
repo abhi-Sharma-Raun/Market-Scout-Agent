@@ -1,0 +1,159 @@
+{
+  "summary": "The job market for mid-level Data Analysts in Bangalore, India exhibits steady posting activity, with 19 relevant roles identified and 13 posted within the last 30 days. Demand focuses heavily on core data querying and visualization tools such as SQL, Power BI, and Python. However, public salary disclosures are completely lacking in this dataset, preventing explicit market compensation benchmarking.",
+  "insights": [
+    {
+      "finding": "SQL is the most frequently mentioned technical skill across Data Analyst postings in Bangalore.",
+      "confidence": "Medium",
+      "evidence_count": 12,
+      "evidence_metric": "skill",
+      "evidence_label": "SQL",
+      "explanation": "SQL was identified in 12 of the 19 relevant postings (63.16%). Note that skill aggregate counts represent overall mentions in postings and do not distinguish required skills from preferred skills.",
+      "posting_evidence": [
+        {
+          "job_id": "/job/Bangalore-Area/Advanced-Data-Analyst--Configuration-Management_JR10464281",
+          "title": "Advanced Data Analyst- Configuration Management",
+          "company": "Airbus",
+          "source": "workday",
+          "job_url": "https://ag.wd3.myworkdayjobs.com/Airbus/job/Bangalore-Area/Advanced-Data-Analyst--Configuration-Management_JR10464281"
+        },
+        {
+          "job_id": "cisco:/job/Bangalore-India/Data-Analyst_2033732",
+          "title": "Data Analyst",
+          "company": "Cisco Systems (India) Private Limited",
+          "source": "workday",
+          "job_url": "https://cisco.wd5.myworkdayjobs.com/Cisco_Careers/job/Bangalore-India/Data-Analyst_2033732"
+        },
+        {
+          "job_id": "4500655647",
+          "title": "Product Analyst",
+          "company": "Snabbit",
+          "source": "linkedin",
+          "job_url": "https://in.linkedin.com/jobs/view/product-analyst-at-snabbit-4500655647"
+        }
+      ]
+    },
+    {
+      "finding": "Power BI is the leading business intelligence tool mentioned in job postings.",
+      "confidence": "Medium",
+      "evidence_count": 9,
+      "evidence_metric": "skill",
+      "evidence_label": "Power BI",
+      "explanation": "Power BI was cited in 9 out of 19 postings (47.37%), placing it above Tableau (6 postings) as the primary visualization skill mentioned. Mentions do not differentiate required from preferred skills.",
+      "posting_evidence": [
+        {
+          "job_id": "cisco:/job/Bangalore-India/Data-Analyst_2033732",
+          "title": "Data Analyst",
+          "company": "Cisco Systems (India) Private Limited",
+          "source": "workday",
+          "job_url": "https://cisco.wd5.myworkdayjobs.com/Cisco_Careers/job/Bangalore-India/Data-Analyst_2033732"
+        },
+        {
+          "job_id": "wasatchproperty:/job/MarketStar-Bangalore-India/Senior-Data-Analyst_R23113-1",
+          "title": "Senior Data Analyst",
+          "company": "LE017-1 Regalix India Pvt Ltd - Karnataka",
+          "source": "workday",
+          "job_url": "https://wasatchproperty.wd1.myworkdayjobs.com/MarketStarCareers/job/MarketStar-Bangalore-India/Senior-Data-Analyst_R23113-1"
+        },
+        {
+          "job_id": "4494337076",
+          "title": "Data Analyst – SAS & Banking",
+          "company": "Artech",
+          "source": "linkedin",
+          "job_url": "https://in.linkedin.com/jobs/view/data-analyst-%E2%80%93-sas-banking-at-artech-4494337076"
+        }
+      ]
+    },
+    {
+      "finding": "PwC leads employer posting activity within the retrieved sample.",
+      "confidence": "Low",
+      "evidence_count": 3,
+      "evidence_metric": "employer",
+      "evidence_label": "PwC",
+      "explanation": "PwC represents 3 out of 19 postings in the sample. Evidence counts below 5 support Low confidence regarding overall employer dominance in the market.",
+      "posting_evidence": [
+        {
+          "job_id": "/job/Bangalore-SDC---Table-Space-Towers---Bangalore/R-R--Data-Analyst--Banking-Operations---Associate---Bangalore_777030WD",
+          "title": "R&R_ Data Analyst- Banking Operations – Associate – Bangalore",
+          "company": "PwC",
+          "source": "workday",
+          "job_url": "https://pwc.wd3.myworkdayjobs.com/CRM_Experienced_Careers_Site/job/Bangalore-SDC---Table-Space-Towers---Bangalore/R-R--Data-Analyst--Banking-Operations---Associate---Bangalore_777030WD"
+        },
+        {
+          "job_id": "/job/Bangalore/GIS-Data-Analyst---Developer----Senior-Associate_775797WD",
+          "title": "GIS Data Analyst / Developer​ - Senior Associate",
+          "company": "PwC",
+          "source": "workday",
+          "job_url": "https://pwc.wd3.myworkdayjobs.com/CRM_Experienced_Careers_Site/job/Bangalore/GIS-Data-Analyst---Developer----Senior-Associate_775797WD"
+        },
+        {
+          "job_id": "/job/Bangalore/Data-Analyst---Associate_771755WD",
+          "title": "Data Analyst - Associate",
+          "company": "PwC",
+          "source": "workday",
+          "job_url": "https://pwc.wd3.myworkdayjobs.com/CRM_Experienced_Careers_Site/job/Bangalore/Data-Analyst---Associate_771755WD"
+        }
+      ]
+    },
+    {
+      "finding": "Compensation disclosures are completely absent across all retrieved relevant listings.",
+      "confidence": "Medium",
+      "evidence_count": 19,
+      "evidence_metric": "relevant_postings",
+      "evidence_label": null,
+      "explanation": "All 19 relevant job listings lacked disclosed compensation figures, preventing the calculation of pay statistics for this role and location.",
+      "posting_evidence": [
+        {
+          "job_id": "/job/Bangalore-Area/Advanced-Data-Analyst--Configuration-Management_JR10464281",
+          "title": "Advanced Data Analyst- Configuration Management",
+          "company": "Airbus",
+          "source": "workday",
+          "job_url": "https://ag.wd3.myworkdayjobs.com/Airbus/job/Bangalore-Area/Advanced-Data-Analyst--Configuration-Management_JR10464281"
+        },
+        {
+          "job_id": "cisco:/job/Bangalore-India/Data-Analyst_2033732",
+          "title": "Data Analyst",
+          "company": "Cisco Systems (India) Private Limited",
+          "source": "workday",
+          "job_url": "https://cisco.wd5.myworkdayjobs.com/Cisco_Careers/job/Bangalore-India/Data-Analyst_2033732"
+        },
+        {
+          "job_id": "4500655647",
+          "title": "Product Analyst",
+          "company": "Snabbit",
+          "source": "linkedin",
+          "job_url": "https://in.linkedin.com/jobs/view/product-analyst-at-snabbit-4500655647"
+        }
+      ]
+    }
+  ],
+  "recommendations": {
+    "suggested_job_title": "Data Analyst",
+    "salary_band": "Insufficient normalized salary data to recommend a range.",
+    "top_skills": [
+      "SQL",
+      "Power BI",
+      "Python",
+      "Tableau",
+      "ETL"
+    ]
+  },
+  "hiring_outlook": {
+    "category": "Competitive",
+    "reason": "Consistent recent listing volume (13 of 19 postings added in the last 30 days) indicates active hiring, though posting data alone cannot measure candidate supply.",
+    "confidence": "Low"
+  },
+  "run_notes": [
+    "Analyzed 44 unique postings across 3 search attempts.",
+    "Search provider: jobspipe. Posting counts reflect the retrieved sample.",
+    "Proposed plans reviewed: 1.",
+    "Search attempt 1 (30-day window): 27 retrieved, 27 new.",
+    "Search attempt 2 (90-day window): 39 retrieved, 15 new.",
+    "Search attempt 3 (90-day window): 38 retrieved, 2 new.",
+    "Search assumptions: Targeting mid-level Data Analyst roles and related analytical titles in Bangalore, India with 2-4 years of experience across all work modes.",
+    "Search assumptions: Expanding the date range window from 30 to 90 days and refining job title targets to include equivalent title variants (such as Business Data Analyst, BI Analyst, Data Analytics Specialist, and Analytics Specialist) to increase yield of mid-level postings in Bangalore, India.",
+    "Search assumptions: Refining target roles to explore additional equivalent title terms (Analytics Associate, Reporting Analyst, Insights Analyst, and Data Operations Analyst) while maintaining the 90-day date range to discover further mid-level Data Analyst postings in Bangalore, India.",
+    "Found 19 relevant postings against the target of 100.",
+    "No salary information was available across the 19 analyzed relevant postings.",
+    "Job posting volumes indicate advertising activity and do not directly measure candidate availability or time-to-fill."
+  ]
+}

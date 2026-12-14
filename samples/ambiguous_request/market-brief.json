@@ -1,0 +1,192 @@
+{
+  "summary": "The market for Software Engineers in New York, USA exhibits strong recent hiring activity, with 74 relevant job postings captured in the last 30 days. Demand is led by major tech companies like Amazon and AWS, with core requirements heavily focused on backend systems, cloud infrastructure, and modern programming languages. Among listings disclosing pay, median target compensation is $174,000 USD annually.",
+  "insights": [
+    {
+      "finding": "Posting activity shows strong recent momentum, with 44 out of 74 relevant postings created within the last 7 days.",
+      "confidence": "High",
+      "evidence_count": 44,
+      "evidence_metric": "recent_7_days",
+      "evidence_label": null,
+      "explanation": "44 postings were published in the last 7 days out of a total 74 relevant postings, showing active demand in the sample.",
+      "posting_evidence": [
+        {
+          "job_id": "4499933551",
+          "title": "Senior Software Engineer",
+          "company": "Virtusa",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/senior-software-engineer-at-virtusa-4499933551"
+        },
+        {
+          "job_id": "4499948160",
+          "title": "Full Stack Engineer",
+          "company": "Stealth Startup",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/full-stack-engineer-at-stealth-startup-4499948160"
+        },
+        {
+          "job_id": "4501916060",
+          "title": "Full-Stack Software Engineer (2809873)",
+          "company": "Referment",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/full-stack-software-engineer-2809873-at-referment-4501916060"
+        }
+      ]
+    },
+    {
+      "finding": "Amazon is the predominant employer in this sample, accounting for 19 postings.",
+      "confidence": "Medium",
+      "evidence_count": 19,
+      "evidence_metric": "employer",
+      "evidence_label": "Amazon",
+      "explanation": "Amazon represents 19 of the 74 postings analyzed. Per confidence rules, counts between 5 and 19 support at most Medium confidence.",
+      "posting_evidence": [
+        {
+          "job_id": "4501352563",
+          "title": "Software Development Engineer",
+          "company": "Amazon",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-development-engineer-at-amazon-4501352563"
+        },
+        {
+          "job_id": "4501067825",
+          "title": "Software Development Engineer, Ads Experience Framework",
+          "company": "Amazon",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-development-engineer-ads-experience-framework-at-amazon-4501067825"
+        },
+        {
+          "job_id": "4500891300",
+          "title": "Software Development Engineer, Ads Agent Fabric, AI Core Infrastructure (ACI)",
+          "company": "Amazon",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-development-engineer-ads-agent-fabric-ai-core-infrastructure-aci-at-amazon-4500891300"
+        }
+      ]
+    },
+    {
+      "finding": "Java is the most frequently cited skill, mentioned in 35 job postings.",
+      "confidence": "High",
+      "evidence_count": 35,
+      "evidence_metric": "skill",
+      "evidence_label": "Java",
+      "explanation": "Java appears in 35 postings (47.3% of relevant postings). Note that posting aggregate counts do not distinguish required skills from preferred skills.",
+      "posting_evidence": [
+        {
+          "job_id": "4484895056",
+          "title": "Associate, Software Developer",
+          "company": "Cantor Fitzgerald",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/associate-software-developer-at-cantor-fitzgerald-4484895056"
+        },
+        {
+          "job_id": "4501777080",
+          "title": "Software Engineer III - UI",
+          "company": "JPMorganChase",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-engineer-iii-ui-at-jpmorganchase-4501777080"
+        },
+        {
+          "job_id": "4500925195",
+          "title": "Backend Engineer",
+          "company": "Fonzi AI",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/backend-engineer-at-fonzi-ai-4500925195"
+        }
+      ]
+    },
+    {
+      "finding": "Amazon Web Services is a top cloud skill requirement, appearing in 26 postings.",
+      "confidence": "High",
+      "evidence_count": 26,
+      "evidence_metric": "skill",
+      "evidence_label": "Amazon Web Services",
+      "explanation": "AWS is mentioned in 26 postings (35.14% of relevant listings), demonstrating high prevalence across software engineering listings in this market.",
+      "posting_evidence": [
+        {
+          "job_id": "4501777080",
+          "title": "Software Engineer III - UI",
+          "company": "JPMorganChase",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-engineer-iii-ui-at-jpmorganchase-4501777080"
+        },
+        {
+          "job_id": "4440820378",
+          "title": "Software Engineer, Data",
+          "company": "MONTICELLOAM, LLC",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-engineer-data-at-monticelloam-llc-4440820378"
+        },
+        {
+          "job_id": "4501352563",
+          "title": "Software Development Engineer",
+          "company": "Amazon",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-development-engineer-at-amazon-4501352563"
+        }
+      ]
+    },
+    {
+      "finding": "For postings that disclose pay, the annual median midpoint salary is $174,000 USD.",
+      "confidence": "High",
+      "evidence_count": 26,
+      "evidence_metric": "salary_disclosures",
+      "evidence_label": null,
+      "explanation": "26 postings provided compensation data (35.14% disclosure rate), with a median midpoint of $174,000 USD and an interquartile range of $137,500 to $197,500 USD.",
+      "posting_evidence": [
+        {
+          "job_id": "b53a7432-d9e4-477a-9a20-28acd8bef540",
+          "title": "Software Engineer",
+          "company": "True Talent Solutions Partners",
+          "source": "ashby",
+          "job_url": "https://jobs.ashbyhq.com/true-talent-solutions-partners/b53a7432-d9e4-477a-9a20-28acd8bef540"
+        },
+        {
+          "job_id": "4484895056",
+          "title": "Associate, Software Developer",
+          "company": "Cantor Fitzgerald",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/associate-software-developer-at-cantor-fitzgerald-4484895056"
+        },
+        {
+          "job_id": "4500921360",
+          "title": "Software Engineer",
+          "company": "Fonzi AI",
+          "source": "linkedin",
+          "job_url": "https://www.linkedin.com/jobs/view/software-engineer-at-fonzi-ai-4500921360"
+        }
+      ]
+    }
+  ],
+  "recommendations": {
+    "suggested_job_title": "Software Engineer",
+    "salary_band": "$137,500 - $197,500 USD per year",
+    "top_skills": [
+      "Java",
+      "Amazon Web Services",
+      "Python",
+      "C#",
+      "Distributed Systems"
+    ]
+  },
+  "hiring_outlook": {
+    "category": "Competitive",
+    "reason": "Substantial posting volume concentrated among prominent tech employers points to active hiring demand, though posting activity alone does not measure candidate availability.",
+    "confidence": "Low"
+  },
+  "run_notes": [
+    "Analyzed 213 unique postings across 3 search attempts.",
+    "Search provider: jobspipe. Posting counts reflect the retrieved sample.",
+    "Proposed plans reviewed: 1.",
+    "Search attempt 1 (30-day window): 100 retrieved, 100 new.",
+    "Search attempt 2 (90-day window): 100 retrieved, 14 new.",
+    "Search attempt 3 (90-day window): 100 retrieved, 99 new.",
+    "Hiring clarification: What is the preferred seniority level or required years of experience for this role? / What is the preferred work mode (e.g., remote, hybrid, or on-site)? Answer: What is the preferred seniority level or required years of experience for this role?\n2-3 yoe\n\nWhat is the preferred work mode (e.g., remote, hybrid, or on-site)?\nany , both remote or on-site",
+    "Search assumptions: Searching for Software Engineer job postings in New York, USA suitable for 2-3 years of experience across any work arrangement (on-site, hybrid, remote).",
+    "Search assumptions: Refining the search by expanding the posting date range from 30 to 90 days and introducing mid-level title variants like Software Engineer II, Application Developer, and Full Stack Developer to capture additional relevant postings for a 2-3 years experience level.",
+    "Search assumptions: Refining search queries to target unsearched software engineering job title variants (Software Development Engineer, Software Engineer 2, Backend Developer, Associate Software Engineer, Software Programmer) while maintaining the 90-day posting window to discover additional relevant postings for candidates with 2-3 years of experience.",
+    "Found 74 relevant postings against the target of 100.",
+    "74 relevant postings analyzed out of 213 total postings retrieved.",
+    "Compensation analysis is limited to the 26 postings (35.14%) that disclosed salary information.",
+    "Skill counts represent total posting mentions and do not differentiate between mandatory and optional candidate requirements."
+  ]
+}

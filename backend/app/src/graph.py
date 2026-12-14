@@ -8,7 +8,8 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -378,17 +379,20 @@ def build_graph(llm1, llm2, llm3, job_client, checkpointer):
     return builder.compile(checkpointer=checkpointer)
 
 
-def new_checkpointer():
+def make_checkpointer(pool: AsyncConnectionPool) -> AsyncPostgresSaver:
     checkpoint_models = (
-        schemas.ClarityAssesment, schemas.SearchPlan, schemas.JobPosting, schemas.BatchAnalysis,
+        HumanMessage, schemas.ClarityAssesment, schemas.SearchPlan,
+        schemas.JobPosting, schemas.BatchAnalysis,
     )
-    return InMemorySaver(serde=JsonPlusSerializer(
+    return AsyncPostgresSaver(pool, serde=JsonPlusSerializer(
         allowed_msgpack_modules=[(model.__module__, model.__name__) for model in checkpoint_models],
     ))
 
 
 def create_scout_graph(
-    job_client: utils.JobClient, *, gemini_api_key: str | None = None,
+    job_client: utils.JobClient, *,
+    checkpointer: AsyncPostgresSaver,
+    gemini_api_key: str | None = None,
 ):
     models = [
         ChatGoogleGenerativeAI(
@@ -401,15 +405,10 @@ def create_scout_graph(
             (settings.gemini_api_key3, "medium"),
         )
     ]
-    return build_graph(*models, job_client, new_checkpointer())
+    return build_graph(*models, job_client, checkpointer)
 
 
-@lru_cache(maxsize=1)
-def get_graph():
-    return create_scout_graph(utils.JobClient(settings.job_search_provider))
 
-graph = get_graph()
-png_bytes = graph.get_graph().draw_mermaid_png()
-
-with open("langgraph_workflow.png", "wb") as f:
-    f.write(png_bytes)
+@lru_cache(maxsize=2)
+def get_graph(checkpointer: AsyncPostgresSaver, provider: Literal["jobspipe", "adzuna"]):
+    return create_scout_graph(utils.JobClient(provider), checkpointer=checkpointer)

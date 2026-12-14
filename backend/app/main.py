@@ -19,7 +19,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, ValidationError
 
+from . import database
 from .config import settings
+from .src.graph import create_scout_graph, get_graph, make_checkpointer
 from .schemas import (
     ReviewSearchPlanRequest, ResumeClarificationRequest, SearchProvider, SessionResponse, StartScoutRequest,
 )
@@ -45,7 +47,8 @@ SESSION_EVENTS = {
 }
 
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins=CORS_ORIGINS or None)
-sessions: dict[str, SessionResponse] = {}
+session_lock = asyncio.Lock()
+active_threads: set[str] = set()
 run_tasks: set[asyncio.Task[None]] = set()
 
 
@@ -63,17 +66,28 @@ class SubscribeSessionRequest(BaseModel):
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(application: FastAPI):
+    pool = database.create_checkpoint_pool()
     try:
+        await pool.open(wait=True)
+        checkpointer = make_checkpointer(pool)
+        await checkpointer.setup()
+        await database.setup_session_table(pool)
+        application.state.checkpointer = checkpointer
+        application.state.checkpointer_pool = pool
         yield
     finally:
-        pending = tuple(run_tasks)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for thread_id in tuple(scoped_runs):
-            _release_scoped_run(thread_id)
-        await sio.shutdown()
+        try:
+            pending = tuple(run_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for thread_id in tuple(scoped_runs):
+                _release_scoped_run(thread_id)
+            get_graph.cache_clear()
+            await sio.shutdown()
+        finally:
+            await pool.close()
 
 
 fastapi_app = FastAPI(title="Talent Market Scout Backend", lifespan=lifespan)
@@ -92,7 +106,7 @@ async def invalid_request(request: Request, _: RequestValidationError) -> JSONRe
     if request.url.path == "/api/scout/start":
         detail = "Invalid hiring request or credentials. Check the selected provider and its key fields."
     else:
-        detail = "Invalid request. Provider and credential options are accepted only when starting a scout."
+        detail = "Invalid scout request. Include the current interrupt ID when responding to a pause."
     return JSONResponse(status_code=422, content={"detail": detail})
 
 
@@ -100,11 +114,60 @@ def _room(thread_id: str) -> str:
     return f"scout:{thread_id}"
 
 
-def _get_session(thread_id: str) -> SessionResponse:
-    session = sessions.get(thread_id)
-    if session is None:
+def _graph_config(thread_id: str) -> dict:
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _session_pool():
+    return fastapi_app.state.checkpointer_pool
+
+
+def _credential_expired(thread_id: str, provider: SearchProvider) -> SessionResponse:
+    return SessionResponse(
+        thread_id=thread_id, status="error", search_provider=provider,
+        error="This run's API credentials expired or were cleared by a backend restart. Start a new hiring request to enter your keys.",
+    )
+
+
+async def _get_session(thread_id: str) -> SessionResponse:
+    if not THREAD_ID_PATTERN.fullmatch(thread_id):
+        raise HTTPException(status_code=422, detail="Invalid thread ID.")
+    stored = await database.load_session(_session_pool(), thread_id)
+    if stored is None:
         raise HTTPException(status_code=404, detail="Scout session not found.")
+    session, uses_custom_credentials = stored
+    if session.status in {"completed", "error"} or thread_id in active_threads:
+        return session
+
+    provider = session.search_provider or settings.job_search_provider
+    if uses_custom_credentials and thread_id not in scoped_runs:
+        session = _credential_expired(thread_id, provider)
+    elif session.status == "running":
+        # Reconcile a saved pause or completed graph if the process exited
+        # before it could update the API session record.
+        graph = _graph_for_session(thread_id, provider)
+        snapshot = await graph.aget_state(_graph_config(thread_id))
+        if any(task.interrupts for task in snapshot.tasks) or (
+            not snapshot.next and snapshot.values.get("market_brief") is not None
+        ):
+            session = _read_graph_result(thread_id, snapshot, provider)
+        else:
+            session = SessionResponse(
+                thread_id=thread_id, status="error", search_provider=provider,
+                error="The backend stopped while this run was processing. Start a new hiring request.",
+            )
+    else:
+        return session
+
+    await database.save_session(_session_pool(), session)
     return session
+
+
+def _graph_for_session(thread_id: str, provider: SearchProvider) -> CompiledStateGraph:
+    run = scoped_runs.get(thread_id)
+    if run is not None:
+        return run.graph
+    return get_graph(fastapi_app.state.checkpointer, provider)
 
 
 def _read_graph_result(thread_id: str, snapshot: StateSnapshot, provider: SearchProvider) -> SessionResponse:
@@ -121,6 +184,7 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot, provider: Search
                         search_plan=value["search_plan"],
                         search_provider=provider,
                         review_version=value["review_version"],
+                        interrupt_id=item.id,
                     )
                 value = value.get("questions")
             prompts = value if isinstance(value, list) else [value]
@@ -130,7 +194,8 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot, provider: Search
         if not questions:
             raise RuntimeError("The graph paused without returning clarification questions.")
         return SessionResponse(
-            thread_id=thread_id, status="clarification_required", questions=questions, search_provider=provider
+            thread_id=thread_id, status="clarification_required", questions=questions,
+            search_provider=provider, interrupt_id=interrupts[0].id,
         )
 
     values = snapshot.values
@@ -188,7 +253,13 @@ def _gemini_error_message(exc: Exception) -> str | None:
 
 def _track_task(task: asyncio.Task[None]) -> None:
     run_tasks.add(task)
-    task.add_done_callback(run_tasks.discard)
+    task.add_done_callback(_finish_task)
+
+
+def _finish_task(task: asyncio.Task[None]) -> None:
+    run_tasks.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Scout background task failed (%s)", type(error).__name__)
 
 
 def _release_scoped_run(thread_id: str) -> None:
@@ -197,134 +268,149 @@ def _release_scoped_run(thread_id: str) -> None:
         run.expiry.cancel()
 
 
-def _expire_scoped_run(thread_id: str) -> None:
-    _release_scoped_run(thread_id)
-    session = sessions[thread_id].model_copy(update={
-        "status": "error",
-        "error": "This paused scout expired. Start a new hiring request to choose a provider and credentials.",
-        "search_plan": None,
-        "review_version": None,
-        "questions": [],
-    })
-    sessions[thread_id] = session
-    _track_task(asyncio.create_task(_publish(session)))
+def _schedule_expiry(thread_id: str) -> None:
+    _track_task(asyncio.create_task(_expire_scoped_run(thread_id)))
+
+
+async def _expire_scoped_run(thread_id: str) -> None:
+    async with session_lock:
+        run = scoped_runs.get(thread_id)
+        if run is None or run.expiry is None:
+            return
+        _release_scoped_run(thread_id)
+        session = await _get_session(thread_id)
+    await _publish(session)
 
 
 async def _run_stage(
-    thread_id: str,
-    request: ScoutRequest,
-    sid: str | None,
+    current: SessionResponse, request: ScoutRequest, sid: str | None,
+    uses_custom_credentials: bool,
 ) -> None:
-    if sid is not None:
-        try:
-            await sio.enter_room(sid, _room(thread_id))
-        except Exception:
-            logger.warning("Could not join scout session %s", thread_id, exc_info=True)
-
-    current = sessions[thread_id]
+    thread_id = current.thread_id
     provider = current.search_provider or settings.job_search_provider
-    uses_scoped_graph = thread_id in scoped_runs
-    await _publish(current)
     try:
-        # Load provider configuration on the first run so docs and health remain available.
-        from .src.graph import create_scout_graph, get_graph
+        if sid is not None:
+            try:
+                await sio.enter_room(sid, _room(thread_id))
+            except Exception:
+                logger.warning("Could not join scout session %s", thread_id, exc_info=True)
+        await _publish(current)
 
-        if isinstance(request, StartScoutRequest):
-            jobs_key = request.jobspipe_api_key or request.adzuna_app_key
-            uses_scoped_graph = (
-                provider != settings.job_search_provider
-                or request.gemini_api_key is not None
-                or jobs_key is not None
-            )
-            if uses_scoped_graph:
-                job_client = JobClient(
-                    provider,
-                    api_key=jobs_key.get_secret_value() if jobs_key is not None else None,
-                    app_id=request.adzuna_app_id.get_secret_value() if request.adzuna_app_id is not None else None,
+        try:
+            if isinstance(request, StartScoutRequest):
+                if uses_custom_credentials:
+                    jobs_key = request.jobspipe_api_key or request.adzuna_app_key
+                    job_client = JobClient(
+                        provider,
+                        api_key=jobs_key.get_secret_value() if jobs_key is not None else None,
+                        app_id=(
+                            request.adzuna_app_id.get_secret_value()
+                            if request.adzuna_app_id is not None else None
+                        ),
+                    )
+                    graph = create_scout_graph(
+                        job_client,
+                        checkpointer=fastapi_app.state.checkpointer,
+                        gemini_api_key=(
+                            request.gemini_api_key.get_secret_value()
+                            if request.gemini_api_key is not None else None
+                        ),
+                    )
+                    scoped_runs[thread_id] = ScopedRun(graph)
+                else:
+                    graph = _graph_for_session(thread_id, provider)
+                graph_input = prepare_initial_state(request.job_description.strip())
+            else:
+                graph = _graph_for_session(thread_id, provider)
+                if isinstance(request, ReviewSearchPlanRequest):
+                    resume_value = request.model_dump(mode="json", exclude={"thread_id", "interrupt_id"})
+                else:
+                    resume_value = request.answer.strip()
+                graph_input = Command(resume=resume_value)
+
+            config = _graph_config(thread_id)
+            await graph.ainvoke(graph_input, config=config, durability="sync")
+            snapshot = await graph.aget_state(config)
+            session = _read_graph_result(thread_id, snapshot, provider)
+        except ScoutError as exc:
+            session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=str(exc))
+        except Exception as exc:
+            display_message = _gemini_error_message(exc)
+            if display_message is None:
+                if uses_custom_credentials:
+                    logger.error("Scout graph failed for thread %s (%s)", thread_id, type(exc).__name__)
+                else:
+                    logger.exception("Scout graph failed for thread %s", thread_id)
+                display_message = "The scout run failed. Check the backend logs and start a new session."
+            else:
+                logger.warning("Scout thread %s stopped: %s", thread_id, display_message)
+            session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=display_message)
+
+        await database.save_session(_session_pool(), session)
+        if thread_id in scoped_runs:
+            if session.status in {"clarification_required", "plan_review_required"}:
+                scoped_runs[thread_id].expiry = asyncio.get_running_loop().call_later(
+                    SCOPED_RUN_PAUSE_SECONDS, _schedule_expiry, thread_id,
                 )
-                graph = create_scout_graph(
-                    job_client,
-                    gemini_api_key=request.gemini_api_key.get_secret_value() if request.gemini_api_key is not None else None,
-                )
-                scoped_runs[thread_id] = ScopedRun(graph)
             else:
-                graph = get_graph()
-            graph_input = prepare_initial_state(request.job_description.strip())
-        else:
-            graph = scoped_runs[thread_id].graph if uses_scoped_graph else get_graph()
-            if isinstance(request, ReviewSearchPlanRequest):
-                graph_input = Command(resume=request.model_dump(mode="json", exclude={"thread_id"}))
-            else:
-                graph_input = Command(resume=request.answer.strip())
-
-        config = {"configurable": {"thread_id": thread_id}}
-        await graph.ainvoke(graph_input, config=config)
-        snapshot = await graph.aget_state(config)
-        session = _read_graph_result(thread_id, snapshot, provider)
-    except ScoutError as exc:
-        session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=str(exc))
-    except Exception as exc:
-        display_message = _gemini_error_message(exc)
-        if display_message is None:
-            if uses_scoped_graph:
-                logger.error("Scout graph failed for thread %s (%s)", thread_id, type(exc).__name__)
-            else:
-                logger.exception("Scout graph failed for thread %s", thread_id)
-            display_message = "The scout run failed. Check the backend logs and start a new session."
-        else:
-            logger.warning("Scout thread %s stopped: %s", thread_id, display_message)
-        session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=display_message)
-
-    sessions[thread_id] = session
-    if thread_id in scoped_runs:
-        if session.status in {"clarification_required", "plan_review_required"}:
-            scoped_runs[thread_id].expiry = asyncio.get_running_loop().call_later(
-                SCOPED_RUN_PAUSE_SECONDS, _expire_scoped_run, thread_id
-            )
-        else:
+                _release_scoped_run(thread_id)
+    finally:
+        active_threads.discard(thread_id)
+        run = scoped_runs.get(thread_id)
+        if run is not None and run.expiry is None:
             _release_scoped_run(thread_id)
     await _publish(session)
 
 
-def _submit(
-    request: ScoutRequest, sid: str | None = None
-) -> SessionResponse:
-    if isinstance(request, StartScoutRequest):
-        if not request.job_description.strip():
-            raise HTTPException(status_code=422, detail="Job description cannot be blank.")
-        thread_id = str(uuid4()) if request.thread_id is None else request.thread_id
-        if not THREAD_ID_PATTERN.fullmatch(thread_id):
-            raise HTTPException(status_code=422, detail="Invalid thread ID.")
-        if thread_id in sessions:
-            raise HTTPException(status_code=409, detail="Scout session already exists.")
-    elif isinstance(request, ReviewSearchPlanRequest):
-        thread_id = request.thread_id
-        current = _get_session(thread_id)
-        if current.status != "plan_review_required":
-            raise HTTPException(status_code=409, detail="This session is not awaiting a search plan decision.")
-        if current.review_version != request.review_version:
-            raise HTTPException(status_code=409, detail="The search plan has changed. Review the latest proposal.")
-    else:
-        if not request.answer.strip():
-            raise HTTPException(status_code=422, detail="Clarification answer cannot be blank.")
-        thread_id = request.thread_id
-        current = _get_session(thread_id)
-        if current.status != "clarification_required":
-            raise HTTPException(status_code=409, detail="This session is not awaiting clarification.")
+async def _submit(request: ScoutRequest, sid: str | None = None) -> SessionResponse:
+    async with session_lock:
+        if isinstance(request, StartScoutRequest):
+            if not request.job_description.strip():
+                raise HTTPException(status_code=422, detail="Job description cannot be blank.")
+            thread_id = str(uuid4()) if request.thread_id is None else request.thread_id
+            if not THREAD_ID_PATTERN.fullmatch(thread_id):
+                raise HTTPException(status_code=422, detail="Invalid thread ID.")
+            provider = request.search_provider or settings.job_search_provider
+            uses_custom_credentials = any(
+                credential is not None for credential in (
+                    request.gemini_api_key, request.jobspipe_api_key, request.adzuna_app_key,
+                )
+            )
+            session = SessionResponse(thread_id=thread_id, status="running", search_provider=provider)
+            if not await database.insert_session(_session_pool(), session, uses_custom_credentials):
+                raise HTTPException(status_code=409, detail="Scout session already exists.")
+        else:
+            thread_id = request.thread_id
+            if isinstance(request, ResumeClarificationRequest) and not request.answer.strip():
+                raise HTTPException(status_code=422, detail="Clarification answer cannot be blank.")
+            if thread_id in active_threads:
+                raise HTTPException(status_code=409, detail="This session is already running.")
+            current = await _get_session(thread_id)
+            expected = "plan_review_required" if isinstance(request, ReviewSearchPlanRequest) else "clarification_required"
+            if current.status != expected:
+                raise HTTPException(status_code=409, detail="The session is no longer waiting for this response. Refresh the session.")
+            provider = current.search_provider or settings.job_search_provider
+            graph = _graph_for_session(thread_id, provider)
+            snapshot = await graph.aget_state(_graph_config(thread_id))
+            if not any(task.interrupts for task in snapshot.tasks):
+                raise HTTPException(status_code=409, detail="The graph has no pending response. Refresh the session.")
+            pending = _read_graph_result(thread_id, snapshot, provider)
+            if pending.status != expected or pending.interrupt_id != request.interrupt_id or (
+                isinstance(request, ReviewSearchPlanRequest) and pending.review_version != request.review_version
+            ):
+                await database.save_session(_session_pool(), pending)
+                raise HTTPException(status_code=409, detail="This request refers to an earlier pause. Refresh the session.")
+            session = SessionResponse(thread_id=thread_id, status="running", search_provider=provider)
+            await database.save_session(_session_pool(), session)
+            run = scoped_runs.get(thread_id)
+            uses_custom_credentials = run is not None
+            if run is not None and run.expiry is not None:
+                run.expiry.cancel()
+                run.expiry = None
 
-    # Claim the session before yielding so duplicate requests cannot run the same thread.
-    if isinstance(request, StartScoutRequest):
-        provider = request.search_provider or settings.job_search_provider
-    else:
-        provider = current.search_provider
-        run = scoped_runs.get(thread_id)
-        if run is not None and run.expiry is not None:
-            run.expiry.cancel()
-            run.expiry = None
-    session = SessionResponse(thread_id=thread_id, status="running", search_provider=provider)
-    sessions[thread_id] = session
-    _track_task(asyncio.create_task(_run_stage(thread_id, request, sid)))
-    return session
+        active_threads.add(thread_id)
+        _track_task(asyncio.create_task(_run_stage(session, request, sid, uses_custom_credentials)))
+        return session
 
 
 @fastapi_app.get("/health")
@@ -339,22 +425,23 @@ async def api_scout_options() -> dict[str, SearchProvider]:
 
 @fastapi_app.post("/api/scout/start", status_code=202)
 async def api_start_scout(request: StartScoutRequest) -> SessionResponse:
-    return _submit(request)
+    return await _submit(request)
 
 
 @fastapi_app.post("/api/scout/resume", status_code=202)
 async def api_resume_scout(request: ResumeClarificationRequest) -> SessionResponse:
-    return _submit(request)
+    return await _submit(request)
 
 
 @fastapi_app.post("/api/scout/plan-review", status_code=202)
 async def api_review_search_plan(request: ReviewSearchPlanRequest) -> SessionResponse:
-    return _submit(request)
+    return await _submit(request)
 
 
 @fastapi_app.get("/api/scout/sessions/{thread_id}")
 async def api_get_session(thread_id: str) -> SessionResponse:
-    return _get_session(thread_id)
+    async with session_lock:
+        return await _get_session(thread_id)
 
 
 async def _socket_submit(
@@ -364,7 +451,7 @@ async def _socket_submit(
 ) -> dict[str, Any]:
     try:
         request = request_model.model_validate(data)
-        return _submit(request, sid).model_dump(mode="json")
+        return (await _submit(request, sid)).model_dump(mode="json")
     except ValidationError:
         return {"status": "error", "status_code": 422, "error": "Invalid scout request."}
     except HTTPException as exc:
@@ -395,9 +482,10 @@ async def handle_review_search_plan(sid: str, data: Any = None) -> dict[str, Any
 async def handle_subscribe_session(sid: str, data: Any = None) -> dict[str, Any]:
     try:
         thread_id = SubscribeSessionRequest.model_validate(data).thread_id
-        _get_session(thread_id)
-        await sio.enter_room(sid, _room(thread_id))
-        return _get_session(thread_id).model_dump(mode="json")
+        async with session_lock:
+            session = await _get_session(thread_id)
+            await sio.enter_room(sid, _room(thread_id))
+            return session.model_dump(mode="json")
     except ValidationError:
         return {"status": "error", "status_code": 422, "error": "Provide a valid thread ID."}
     except HTTPException as exc:

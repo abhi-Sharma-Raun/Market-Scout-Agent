@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -70,21 +71,15 @@ def submit_session(path: str, body: dict) -> dict:
             session = get_session(body["thread_id"])
         except ScoutAPIError:
             raise exc from None
-        if path.endswith("/resume") and session["status"] == "clarification_required":
-            raise exc
-        if (
-            path.endswith("/plan-review")
-            and session["status"] == "plan_review_required"
-            and session.get("review_version") == body["review_version"]
-        ):
+        if body.get("interrupt_id") and session.get("interrupt_id") == body["interrupt_id"]:
             raise exc
         return session
 
 
 def reset_scout() -> None:
     for key in (
-        "scout_session", "scout_draft", "scout_request", "scout_description", "scout_round",
-        "scout_provider", "scout_own_gemini", "scout_own_provider", *CREDENTIAL_WIDGETS,
+        "scout_session", "scout_draft", "scout_request", "scout_description",
+        "scout_provider", "scout_own_gemini", "scout_own_provider", "scout_reconnect_id", *CREDENTIAL_WIDGETS,
     ):
         st.session_state.pop(key, None)
 
@@ -203,10 +198,9 @@ def clarification_form(session: dict) -> None:
         st.error("The agent paused without returning valid clarification questions.")
         return
 
-    round_number = st.session_state.get("scout_round", 0)
-    with st.form(f"clarification_{round_number}", border=True):
+    with st.form(f"clarification_{session['interrupt_id']}", border=True):
         answers = [
-            st.text_area(question, key=f"scout_answer_{round_number}_{index}", height=85).strip()
+            st.text_area(question, key=f"scout_answer_{session['interrupt_id']}_{index}", height=85).strip()
             for index, question in enumerate(questions)
         ]
         submitted = st.form_submit_button("Continue research", type="primary")
@@ -222,13 +216,13 @@ def clarification_form(session: dict) -> None:
     )
     try:
         updated = submit_session(
-            "/api/scout/resume", {"thread_id": session["thread_id"], "answer": answer}
+            "/api/scout/resume",
+            {"thread_id": session["thread_id"], "interrupt_id": session["interrupt_id"], "answer": answer},
         )
     except ScoutAPIError as exc:
         st.error(str(exc))
         return
     st.session_state.scout_session = updated
-    st.session_state.scout_round = round_number + 1
     st.rerun()
 
 
@@ -256,7 +250,7 @@ def review_plan_form(session: dict) -> None:
     if provider == "jobspipe":
         st.caption("JobsPipe searches these job titles. Experience and required skills are checked against the returned listings.")
     st.caption("Approval starts the search. If results are sparse, the scout may adjust the search terms or extend the date window while keeping the approved filters.")
-    with st.form(f"plan_review_{version}", border=True):
+    with st.form(f"plan_review_{session['interrupt_id']}", border=True):
         feedback = st.text_area(
             "What should change?",
             placeholder="For example, add Business Intelligence Analyst or search the last 60 days.",
@@ -275,6 +269,7 @@ def review_plan_form(session: dict) -> None:
             "/api/scout/plan-review",
             {
                 "thread_id": session["thread_id"], "review_version": version,
+                "interrupt_id": session["interrupt_id"],
                 "action": "revise" if revise else "approve", "feedback": feedback if revise else None,
             },
         )
@@ -318,7 +313,10 @@ def show_session(session: dict) -> None:
     for key in CREDENTIAL_WIDGETS:
         st.session_state.pop(key, None)
     with st.expander("Hiring request"):
-        st.text(st.session_state.scout_request)
+        if description := st.session_state.get("scout_request"):
+            st.text(description)
+        st.caption("Session ID. Keep it private and save it if you need to reopen this run.")
+        st.code(session["thread_id"], language=None)
         provider = session.get("search_provider")
         if provider in PROVIDER_LABELS:
             st.caption(f"Job postings provider: {PROVIDER_LABELS[provider]}")
@@ -338,6 +336,25 @@ def show_session(session: dict) -> None:
     st.button("New hiring request", on_click=reset_scout)
 
 
+
+def reopen_session() -> None:
+    with st.expander("Reopen an existing hiring request"):
+        with st.form("scout_reconnect", clear_on_submit=False):
+            thread_id = st.text_input("Session ID", key="scout_reconnect_id").strip()
+            submitted = st.form_submit_button("Reopen session")
+        if not submitted:
+            return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", thread_id):
+            st.error("Enter a valid session ID.")
+            return
+        try:
+            st.session_state.scout_session = get_session(thread_id)
+        except ScoutAPIError as exc:
+            st.error(str(exc))
+            return
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="Talent Market Scout", layout="centered")
     # Increase rem-based text and controls while respecting browser text settings.
@@ -346,6 +363,7 @@ def main() -> None:
 
     session = st.session_state.get("scout_session")
     if session is None:
+        reopen_session()
         intake_form()
     else:
         show_session(session)
