@@ -10,6 +10,8 @@ import socketio
 from fastapi import FastAPI, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from google.genai.errors import APIError
+from langchain_core.exceptions import ContextOverflowError, ModelRateLimitError
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, ValidationError
 
@@ -127,6 +129,32 @@ async def _publish(session: SessionResponse) -> None:
         logger.exception("Could not publish scout session %s", session.thread_id)
 
 
+def _gemini_error_message(exc: Exception) -> str | None:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ContextOverflowError):
+            return "Gemini input token limit exceeded. Start a new scout with a shorter request or a smaller search target."
+        if isinstance(current, ModelRateLimitError):
+            return "Gemini rate limit or quota exceeded (429). Wait and try again, or check your Gemini quota."
+        if isinstance(current, APIError):
+            if current.code == 429:
+                return "Gemini free tier rate limit or quota exceeded (429). Wait and try again, or Clone the project and use your own gemini api key"
+            if current.code == 503:
+                return "Gemini is temporarily unavailable (503). Start a new scout in a few minutes."
+            message = (current.message or "").lower()
+            if current.code in {400, 413} and any(
+                phrase in message for phrase in (
+                    "token limit", "context window", "too many input tokens",
+                    "exceeds the maximum number of tokens",
+                )
+            ):
+                return "Gemini input token limit exceeded. Start a new scout with a shorter request or a smaller search target."
+        current = current.__cause__ or current.__context__
+    return None
+
+
 async def _run_stage(
     thread_id: str,
     request: ScoutRequest,
@@ -158,13 +186,14 @@ async def _run_stage(
         session = _read_graph_result(thread_id, snapshot)
     except ScoutError as exc:
         session = SessionResponse(thread_id=thread_id, status="error", error=str(exc))
-    except Exception:
-        logger.exception("Scout graph failed for thread %s", thread_id)
-        session = SessionResponse(
-            thread_id=thread_id,
-            status="error",
-            error="The scout run failed. Check the backend logs and start a new session.",
-        )
+    except Exception as exc:
+        display_message = _gemini_error_message(exc)
+        if display_message is None:
+            logger.exception("Scout graph failed for thread %s", thread_id)
+            display_message = "The scout run failed. Check the backend logs and start a new session."
+        else:
+            logger.warning("Scout thread %s stopped: %s", thread_id, display_message)
+        session = SessionResponse(thread_id=thread_id, status="error", error=display_message)
 
     sessions[thread_id] = session
     await _publish(session)
