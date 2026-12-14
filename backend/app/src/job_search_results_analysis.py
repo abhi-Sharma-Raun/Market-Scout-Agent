@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit
 from typing import Any, Optional
 from langchain_core.exceptions import OutputParserException
 from langchain_core.prompts import ChatPromptTemplate
-from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief, MarketRecommendations, PostingEvidence
+from .schemas import BatchAnalysis, MarketAnalysis, DemandMetrics, CompensationMetrics, EmployerMetric, SkillMetric, MarketBrief, MarketRecommendations, PostingEvidence, SalaryObservation, CompensationAudit
 from .prompts.job_results_analysis_prompt import BATCH_ANALYSIS_SYSTEM_PROMPT, MARKET_BRIEF_SYSTEM_PROMPT
 
 
@@ -533,15 +533,7 @@ def validate_insight_evidence(brief: MarketBrief, analysis: MarketAnalysis) -> N
 
 
 
-def attach_posting_evidence(
-    brief: MarketBrief,
-    analysis: MarketAnalysis,
-    postings: list,
-    batches: list[BatchAnalysis],
-    *,
-    now: datetime,
-    currency_rates: dict | None = None,
-) -> None:
+def attach_posting_evidence(brief: MarketBrief, analysis: MarketAnalysis, postings: list, batches: list[BatchAnalysis],*, now: datetime, currency_rates: dict | None = None) -> None:
     relevant_ids = set(analysis.relevant_job_ids)
     relevant = {}
     for index, posting in enumerate(postings):
@@ -556,6 +548,17 @@ def attach_posting_evidence(
     }
     compensation = analysis.compensation
     rates = currency_rates or {}
+    observations = []
+    for job_id, job in relevant.items():
+        bounds = normalized_salary_bounds(job, compensation.currency, compensation.period, rates)
+        if bounds is None:
+            continue
+        low, high = bounds
+        observations.append(
+            SalaryObservation(job_id=job_id, normalized_min=low, normalized_max=high, midpoint=(low + high) / 2)
+        )
+    brief._compensation_audit = CompensationAudit(metrics=compensation, observations=observations, data_limitations=analysis.data_limitations)
+    
     for insight in brief.insights:
         metric = insight.evidence_metric
         label = insight.evidence_label or ""
@@ -730,7 +733,7 @@ async def analyze_market(postings: list,hiring_requirements: dict,llm_batch, llm
     market_brief = await generate_market_brief(hiring_requirements=hiring_requirements, market_analysis=market_analysis, llm=llm_market, questions_and_answers=questions_and_answers)
 
     attach_posting_evidence(
-        brief, market_analysis, postings, batch_results, now=reference_time, currency_rates=currency_rates
+        market_brief, market_analysis, postings, batch_results, now=reference_time, currency_rates=currency_rates
     )
 
     # Step 4: Generate both output formats.

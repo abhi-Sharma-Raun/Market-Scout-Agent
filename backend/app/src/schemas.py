@@ -1,6 +1,5 @@
 from typing import List, Literal, Optional
-
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, PrivateAttr, computed_field
 
 
 class HiringInfo(BaseModel):
@@ -209,18 +208,35 @@ class MarketRecommendations(BaseModel):
 
 
 class HiringOutlook(BaseModel):
-    category: Literal["Favourable", "Competitive", "Hard to fill"] = Field(
-        description="Overall hiring outlook supported by the available market evidence."
-    )
+    category: Literal["Favourable", "Competitive", "Hard to fill"] = Field(description="Overall hiring outlook supported by the available market evidence.")
     reason: str = Field(description="One sentence explaining the provisional outlook using the supplied evidence.")
     confidence: Literal["Low"] = Field(default="Low", description="Posting-only hiring outlooks have low confidence.")
 
+class SalaryObservation(BaseModel):
+    job_id: str
+    normalized_min: float
+    normalized_max: float
+    midpoint: float
+
+class CompensationAudit(BaseModel):
+    metrics: CompensationMetrics
+    observations: list[SalaryObservation]
+    data_limitations: list[str]
 
 class MarketBrief(BaseModel):
     summary: str = Field(description="Two to three sentences summarizing the market for the requested role and location.")
     insights: list[MarketInsight] = Field(description="Findings backed by the supplied demand, pay, employer, or skill data.")
     recommendations: MarketRecommendations = Field(description="Practical job advertisement recommendations.")
     hiring_outlook: Optional[HiringOutlook] = Field(description="Evidence-based hiring outlook, or null when no relevant evidence exists.")
-    run_notes: list[str] = Field(
-        description="Relevant assumptions, clarification questions and answers, posting counts, and data limitations."
-    )
+    run_notes: list[str] = Field(description="Relevant assumptions, clarification questions and answers, posting counts, and data limitations.")
+    _compensation_audit: CompensationAudit | None = PrivateAttr(default=None)
+
+    @computed_field
+    @property
+    def compensation_audit(self) -> CompensationAudit | None:
+        return self._compensation_audit
+
+    @computed_field
+    @property
+    def outlook_status(self) -> Literal["available", "insufficient_evidence"]:
+        return "available" if self.hiring_outlook is not None else "insufficient_evidence"

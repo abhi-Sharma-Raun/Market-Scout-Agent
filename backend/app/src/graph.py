@@ -288,7 +288,7 @@ def make_write_brief_node(llm, provider):
             raise utils.ScoutError(attempts[-1]["error"] or "The jobs provider could not complete a search.")
         requirements = effective_requirements(state)
         approved = state["approved_search_plan"]
-        currency = requirements.get("currency") or utils.market_currency(approved) or "INR"
+        currency = requirements.get("currency") or utils.market_currency(approved, provider) or "INR"
         currency = currency.upper()
         reference_time = datetime.now(timezone.utc)
         analysis = build_market_analysis(
@@ -387,11 +387,12 @@ def new_checkpointer():
     ))
 
 
-@lru_cache(maxsize=1)
-def get_graph():
+def create_scout_graph(
+    job_client: utils.JobClient, *, gemini_api_key: str | None = None,
+):
     models = [
         ChatGoogleGenerativeAI(
-            model=settings.gemini_model, api_key=key, max_retries=2,
+            model=settings.gemini_model, api_key=gemini_api_key or key, max_retries=2,
             temperature=0.01, thinking_level=level,
         )
         for key, level in (
@@ -400,4 +401,15 @@ def get_graph():
             (settings.gemini_api_key3, "medium"),
         )
     ]
-    return build_graph(*models, utils.JobClient(settings.job_search_provider), new_checkpointer())
+    return build_graph(*models, job_client, new_checkpointer())
+
+
+@lru_cache(maxsize=1)
+def get_graph():
+    return create_scout_graph(utils.JobClient(settings.job_search_provider))
+
+graph = get_graph()
+png_bytes = graph.get_graph().draw_mermaid_png()
+
+with open("langgraph_workflow.png", "wb") as f:
+    f.write(png_bytes)

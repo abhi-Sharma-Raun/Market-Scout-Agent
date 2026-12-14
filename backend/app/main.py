@@ -3,21 +3,27 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
 import socketio
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from google.genai.errors import APIError
 from langchain_core.exceptions import ContextOverflowError, ModelRateLimitError
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, ValidationError
 
 from .config import settings
-from .schemas import ReviewSearchPlanRequest, ResumeClarificationRequest, SessionResponse, StartScoutRequest
-from .src.utils import ScoutError, prepare_initial_state
+from .schemas import (
+    ReviewSearchPlanRequest, ResumeClarificationRequest, SearchProvider, SessionResponse, StartScoutRequest,
+)
+from .src.utils import JobClient, ScoutError, prepare_initial_state
 
 ScoutRequest = StartScoutRequest | ResumeClarificationRequest | ReviewSearchPlanRequest
 
@@ -28,6 +34,7 @@ CORS_ORIGINS = [
     for origin in os.getenv("SCOUT_ALLOWED_ORIGINS", "").split(",")
     if origin.strip()
 ]
+SCOPED_RUN_PAUSE_SECONDS = 30 * 60
 THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SESSION_EVENTS = {
     "running": "agent_status",
@@ -40,6 +47,15 @@ SESSION_EVENTS = {
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins=CORS_ORIGINS or None)
 sessions: dict[str, SessionResponse] = {}
 run_tasks: set[asyncio.Task[None]] = set()
+
+
+@dataclass
+class ScopedRun:
+    graph: CompiledStateGraph
+    expiry: asyncio.TimerHandle | None = None
+
+
+scoped_runs: dict[str, ScopedRun] = {}
 
 
 class SubscribeSessionRequest(BaseModel):
@@ -55,6 +71,8 @@ async def lifespan(_: FastAPI):
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        for thread_id in tuple(scoped_runs):
+            _release_scoped_run(thread_id)
         await sio.shutdown()
 
 
@@ -68,6 +86,16 @@ if CORS_ORIGINS:
     )
 
 
+@fastapi_app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, _: RequestValidationError) -> JSONResponse:
+    # FastAPI's default validation response includes the rejected input.
+    if request.url.path == "/api/scout/start":
+        detail = "Invalid hiring request or credentials. Check the selected provider and its key fields."
+    else:
+        detail = "Invalid request. Provider and credential options are accepted only when starting a scout."
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
 def _room(thread_id: str) -> str:
     return f"scout:{thread_id}"
 
@@ -79,7 +107,7 @@ def _get_session(thread_id: str) -> SessionResponse:
     return session
 
 
-def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionResponse:
+def _read_graph_result(thread_id: str, snapshot: StateSnapshot, provider: SearchProvider) -> SessionResponse:
     interrupts = [item for task in snapshot.tasks for item in task.interrupts]
     if interrupts:
         questions = []
@@ -91,7 +119,7 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
                         thread_id=thread_id,
                         status="plan_review_required",
                         search_plan=value["search_plan"],
-                        search_provider=settings.job_search_provider,
+                        search_provider=provider,
                         review_version=value["review_version"],
                     )
                 value = value.get("questions")
@@ -102,7 +130,7 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
         if not questions:
             raise RuntimeError("The graph paused without returning clarification questions.")
         return SessionResponse(
-            thread_id=thread_id, status="clarification_required", questions=questions
+            thread_id=thread_id, status="clarification_required", questions=questions, search_provider=provider
         )
 
     values = snapshot.values
@@ -112,6 +140,7 @@ def _read_graph_result(thread_id: str, snapshot: StateSnapshot) -> SessionRespon
     return SessionResponse(
         thread_id=thread_id,
         status="completed",
+        search_provider=provider,
         market_brief=jsonable_encoder(values["market_brief"]),
         market_brief_markdown=values["market_brief_markdown"],
         market_brief_json=values["market_brief_json"],
@@ -139,8 +168,10 @@ def _gemini_error_message(exc: Exception) -> str | None:
         if isinstance(current, ModelRateLimitError):
             return "Gemini rate limit or quota exceeded (429). Wait and try again, or check your Gemini quota."
         if isinstance(current, APIError):
+            if current.code in {401, 403}:
+                return f"Gemini rejected the credentials or access ({current.code}). Check the key and model access, then start a new scout."
             if current.code == 429:
-                return "Gemini free tier rate limit or quota exceeded (429). Wait and try again, or Clone the project and use your own gemini api key"
+                return "Gemini rate limit or quota exceeded (429). Wait and try again, or check your Gemini quota."
             if current.code == 503:
                 return "Gemini is temporarily unavailable (503). Start a new scout in a few minutes."
             message = (current.message or "").lower()
@@ -155,6 +186,30 @@ def _gemini_error_message(exc: Exception) -> str | None:
     return None
 
 
+def _track_task(task: asyncio.Task[None]) -> None:
+    run_tasks.add(task)
+    task.add_done_callback(run_tasks.discard)
+
+
+def _release_scoped_run(thread_id: str) -> None:
+    run = scoped_runs.pop(thread_id, None)
+    if run is not None and run.expiry is not None:
+        run.expiry.cancel()
+
+
+def _expire_scoped_run(thread_id: str) -> None:
+    _release_scoped_run(thread_id)
+    session = sessions[thread_id].model_copy(update={
+        "status": "error",
+        "error": "This paused scout expired. Start a new hiring request to choose a provider and credentials.",
+        "search_plan": None,
+        "review_version": None,
+        "questions": [],
+    })
+    sessions[thread_id] = session
+    _track_task(asyncio.create_task(_publish(session)))
+
+
 async def _run_stage(
     thread_id: str,
     request: ScoutRequest,
@@ -166,36 +221,68 @@ async def _run_stage(
         except Exception:
             logger.warning("Could not join scout session %s", thread_id, exc_info=True)
 
-    await _publish(sessions[thread_id])
+    current = sessions[thread_id]
+    provider = current.search_provider or settings.job_search_provider
+    uses_scoped_graph = thread_id in scoped_runs
+    await _publish(current)
     try:
         # Load provider configuration on the first run so docs and health remain available.
-        from .src.graph import get_graph
+        from .src.graph import create_scout_graph, get_graph
 
-        graph = get_graph()
+        if isinstance(request, StartScoutRequest):
+            jobs_key = request.jobspipe_api_key or request.adzuna_app_key
+            uses_scoped_graph = (
+                provider != settings.job_search_provider
+                or request.gemini_api_key is not None
+                or jobs_key is not None
+            )
+            if uses_scoped_graph:
+                job_client = JobClient(
+                    provider,
+                    api_key=jobs_key.get_secret_value() if jobs_key is not None else None,
+                    app_id=request.adzuna_app_id.get_secret_value() if request.adzuna_app_id is not None else None,
+                )
+                graph = create_scout_graph(
+                    job_client,
+                    gemini_api_key=request.gemini_api_key.get_secret_value() if request.gemini_api_key is not None else None,
+                )
+                scoped_runs[thread_id] = ScopedRun(graph)
+            else:
+                graph = get_graph()
+            graph_input = prepare_initial_state(request.job_description.strip())
+        else:
+            graph = scoped_runs[thread_id].graph if uses_scoped_graph else get_graph()
+            if isinstance(request, ReviewSearchPlanRequest):
+                graph_input = Command(resume=request.model_dump(mode="json", exclude={"thread_id"}))
+            else:
+                graph_input = Command(resume=request.answer.strip())
 
         config = {"configurable": {"thread_id": thread_id}}
-        if isinstance(request, StartScoutRequest):
-            graph_input = prepare_initial_state(request.job_description.strip())
-        elif isinstance(request, ReviewSearchPlanRequest):
-            graph_input = Command(resume=request.model_dump(mode="json", exclude={"thread_id"}))
-        else:
-            graph_input = Command(resume=request.answer.strip())
-
         await graph.ainvoke(graph_input, config=config)
         snapshot = await graph.aget_state(config)
-        session = _read_graph_result(thread_id, snapshot)
+        session = _read_graph_result(thread_id, snapshot, provider)
     except ScoutError as exc:
-        session = SessionResponse(thread_id=thread_id, status="error", error=str(exc))
+        session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=str(exc))
     except Exception as exc:
         display_message = _gemini_error_message(exc)
         if display_message is None:
-            logger.exception("Scout graph failed for thread %s", thread_id)
+            if uses_scoped_graph:
+                logger.error("Scout graph failed for thread %s (%s)", thread_id, type(exc).__name__)
+            else:
+                logger.exception("Scout graph failed for thread %s", thread_id)
             display_message = "The scout run failed. Check the backend logs and start a new session."
         else:
             logger.warning("Scout thread %s stopped: %s", thread_id, display_message)
-        session = SessionResponse(thread_id=thread_id, status="error", error=display_message)
+        session = SessionResponse(thread_id=thread_id, status="error", search_provider=provider, error=display_message)
 
     sessions[thread_id] = session
+    if thread_id in scoped_runs:
+        if session.status in {"clarification_required", "plan_review_required"}:
+            scoped_runs[thread_id].expiry = asyncio.get_running_loop().call_later(
+                SCOPED_RUN_PAUSE_SECONDS, _expire_scoped_run, thread_id
+            )
+        else:
+            _release_scoped_run(thread_id)
     await _publish(session)
 
 
@@ -221,21 +308,33 @@ def _submit(
         if not request.answer.strip():
             raise HTTPException(status_code=422, detail="Clarification answer cannot be blank.")
         thread_id = request.thread_id
-        if _get_session(thread_id).status != "clarification_required":
+        current = _get_session(thread_id)
+        if current.status != "clarification_required":
             raise HTTPException(status_code=409, detail="This session is not awaiting clarification.")
 
     # Claim the session before yielding so duplicate requests cannot run the same thread.
-    session = SessionResponse(thread_id=thread_id, status="running")
+    if isinstance(request, StartScoutRequest):
+        provider = request.search_provider or settings.job_search_provider
+    else:
+        provider = current.search_provider
+        run = scoped_runs.get(thread_id)
+        if run is not None and run.expiry is not None:
+            run.expiry.cancel()
+            run.expiry = None
+    session = SessionResponse(thread_id=thread_id, status="running", search_provider=provider)
     sessions[thread_id] = session
-    task = asyncio.create_task(_run_stage(thread_id, request, sid))
-    run_tasks.add(task)
-    task.add_done_callback(run_tasks.discard)
+    _track_task(asyncio.create_task(_run_stage(thread_id, request, sid)))
     return session
 
 
 @fastapi_app.get("/health")
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@fastapi_app.get("/api/scout/options")
+async def api_scout_options() -> dict[str, SearchProvider]:
+    return {"search_provider": settings.job_search_provider}
 
 
 @fastapi_app.post("/api/scout/start", status_code=202)
