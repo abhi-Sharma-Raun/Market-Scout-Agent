@@ -1,5 +1,6 @@
 import json
 import os
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
@@ -7,6 +8,8 @@ import streamlit as st
 
 API_BASE = os.getenv("SCOUT_API_URL", "http://127.0.0.1:8000").rstrip("/")
 API_TIMEOUT = (3, 8)
+PROVIDER_LABELS = {"jobspipe": "JobsPipe", "adzuna": "Adzuna"}
+CREDENTIAL_WIDGETS = ("scout_gemini_key", "scout_jobspipe_key", "scout_adzuna_id", "scout_adzuna_key")
 SESSION_STATUSES = {"running", "clarification_required", "plan_review_required", "completed", "error"}
 
 
@@ -16,9 +19,11 @@ class ScoutAPIError(Exception):
         self.status_code = status_code
 
 
-def api_request(method: str, path: str, body: dict | None = None) -> dict:
+def request_payload(method: str, path: str, body: dict | None = None) -> dict:
     try:
-        response = requests.request(method, f"{API_BASE}{path}", json=body, timeout=API_TIMEOUT)
+        response = requests.request(
+            method, f"{API_BASE}{path}", json=body, timeout=API_TIMEOUT, allow_redirects=False,
+        )
     except requests.Timeout:
         raise ScoutAPIError("The backend took too long to respond. Try again.") from None
     except requests.RequestException:
@@ -34,9 +39,15 @@ def api_request(method: str, path: str, body: dict | None = None) -> dict:
         message = detail if isinstance(detail, str) else f"The backend returned HTTP {response.status_code}."
         raise ScoutAPIError(message, response.status_code)
 
+    if not isinstance(payload, dict):
+        raise ScoutAPIError("The backend returned an invalid response.")
+    return payload
+
+
+def api_request(method: str, path: str, body: dict | None = None) -> dict:
+    payload = request_payload(method, path, body)
     if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("thread_id"), str)
+        not isinstance(payload.get("thread_id"), str)
         or not isinstance(payload.get("status"), str)
         or payload.get("status") not in SESSION_STATUSES
     ):
@@ -71,12 +82,23 @@ def submit_session(path: str, body: dict) -> dict:
 
 
 def reset_scout() -> None:
-    for key in ("scout_session", "scout_draft", "scout_request", "scout_description", "scout_round"):
+    for key in (
+        "scout_session", "scout_draft", "scout_request", "scout_description", "scout_round",
+        "scout_provider", "scout_own_gemini", "scout_own_provider", *CREDENTIAL_WIDGETS,
+    ):
         st.session_state.pop(key, None)
 
 
 def intake_form() -> None:
-    with st.form("hiring_request", border=True):
+    if "scout_default_provider" not in st.session_state:
+        try:
+            default = request_payload("GET", "/api/scout/options").get("search_provider")
+        except ScoutAPIError:
+            default = None
+        st.session_state.scout_default_provider = default if default in PROVIDER_LABELS else "jobspipe"
+
+    credentials = {}
+    with st.container(border=True):
         description = st.text_area(
             "Hiring request",
             placeholder="Data Analyst in Bangalore, 2–4 years of experience, hybrid, strong SQL.",
@@ -84,7 +106,32 @@ def intake_form() -> None:
             key="scout_description",
         )
         st.caption("Include the role and location. Add experience, work mode, and skills if you know them.")
-        submitted = st.form_submit_button("Start market scout", type="primary")
+        providers = list(PROVIDER_LABELS)
+        provider = st.selectbox(
+            "Job postings provider", providers,
+            index=providers.index(st.session_state.scout_default_provider),
+            format_func=PROVIDER_LABELS.__getitem__, key="scout_provider",
+        )
+        if st.checkbox("Use my own Gemini API key", key="scout_own_gemini"):
+            credentials["gemini_api_key"] = st.text_input(
+                "Gemini API key", type="password", key="scout_gemini_key",
+                help="One key is used for Gemini throughout this run.",
+            ).strip()
+
+        if st.checkbox("Use my own jobs-provider credentials", key="scout_own_provider"):
+            if provider == "jobspipe":
+                credentials["jobspipe_api_key"] = st.text_input(
+                    "JobsPipe API key", type="password", key="scout_jobspipe_key",
+                ).strip()
+            else:
+                credentials["adzuna_app_id"] = st.text_input(
+                    "Adzuna application ID", type="password", key="scout_adzuna_id",
+                ).strip()
+                credentials["adzuna_app_key"] = st.text_input(
+                    "Adzuna application key", type="password", key="scout_adzuna_key",
+                ).strip()
+        st.caption("Provider and credentials are locked after you start the scout.")
+        submitted = st.button("Start market scout", type="primary")
 
     if not submitted:
         return
@@ -92,13 +139,31 @@ def intake_form() -> None:
     if not description:
         st.error("Enter a hiring request to continue.")
         return
+    if any(not value for value in credentials.values()):
+        st.error("Fill in every credential field you chose, or use the configured application credentials.")
+        return
+    if credentials:
+        backend = urlsplit(API_BASE)
+        if backend.scheme != "https" and not (
+            backend.scheme == "http" and backend.hostname in {"localhost", "127.0.0.1", "::1"}
+        ):
+            st.error("Submit your credentials through an HTTPS backend or a local backend.")
+            return
 
+    # Retain the same thread ID across retries of an identical submission.
+    signature = hash((description, provider, tuple(credentials.items())))
     draft = st.session_state.get("scout_draft")
-    if draft is None or draft["job_description"] != description:
-        draft = {"thread_id": str(uuid4()), "job_description": description}
+    if draft is None or draft["signature"] != signature:
+        draft = {"thread_id": str(uuid4()), "signature": signature}
         st.session_state.scout_draft = draft
     try:
-        session = submit_session("/api/scout/start", draft)
+        session = submit_session(
+            "/api/scout/start",
+            {
+                "thread_id": draft["thread_id"], "job_description": description,
+                "search_provider": provider, **credentials,
+            },
+        )
     except ScoutAPIError as exc:
         st.error(str(exc))
         return
@@ -249,16 +314,14 @@ def show_brief(session: dict) -> None:
             )
 
 
-def main() -> None:
-    st.set_page_config(page_title="Talent Market Scout", layout="centered")
-    st.title("Talent Market Scout")
-    session = st.session_state.get("scout_session")
-    if session is None:
-        intake_form()
-        return
-
+def show_session(session: dict) -> None:
+    for key in CREDENTIAL_WIDGETS:
+        st.session_state.pop(key, None)
     with st.expander("Hiring request"):
         st.text(st.session_state.scout_request)
+        provider = session.get("search_provider")
+        if provider in PROVIDER_LABELS:
+            st.caption(f"Job postings provider: {PROVIDER_LABELS[provider]}")
 
     status = session["status"]
     if status == "running":
@@ -273,6 +336,28 @@ def main() -> None:
         st.error(session.get("error") or "The scout could not finish this run.")
 
     st.button("New hiring request", on_click=reset_scout)
+
+
+def main() -> None:
+    st.set_page_config(page_title="Talent Market Scout", layout="centered")
+    # Increase rem-based text and controls while respecting browser text settings.
+    st.html("<style>:root { font-size: 112.5% !important; }</style>")
+    st.title("Talent Market Scout")
+
+    session = st.session_state.get("scout_session")
+    if session is None:
+        intake_form()
+    else:
+        show_session(session)
+
+    st.divider()
+    st.markdown(
+        "**API troubleshooting**\n\n"
+        "- **429 · Rate limit or quota reached.** Check the provider's request and token quotas "
+        "for your project or account, then retry when the limit clears.\n"
+        "- **503 · Provider temporarily unavailable.** Wait a few minutes and retry. "
+        "If the error names Gemini, test the same model in [Google AI Studio](https://aistudio.google.com/)."
+    )
 
 
 if __name__ == "__main__":

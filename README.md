@@ -1,10 +1,10 @@
 # Talent Market Scout
 
-Talent Market Scout turns a hiring request into a market brief based on job postings. It asks for missing details, presents a search plan for approval, and reports relevant posting volume, hiring employers, skills mentioned, and salary coverage. The final brief is available in Markdown and JSON.
+Talent Market Scout turns a hiring request into an evidence-backed brief on posting activity, employers, skills, and compensation. It asks for clarification when needed and lets the user approve or revise the search plan before fetching listings. Streamlit displays the result and offers Markdown and JSON downloads.
 
 ## Run locally
 
-Use Python 3.12 and a Gemini API key. You also need credentials for either JobsPipe or Adzuna.
+Use Python 3.12. A run needs Gemini credentials and access to either JobsPipe or Adzuna. You can configure server defaults in `backend/.env` or enter your own credentials when starting a scout.
 
 From the project root in PowerShell:
 
@@ -14,16 +14,17 @@ python -m venv venv
 if (-not (Test-Path backend\.env)) { Copy-Item .env.example backend\.env }
 ```
 
-Edit `backend/.env`. Fill in all three Gemini key variables. You can reuse the same key. The configured Gemini model must be available to your account.
+| Service | Server defaults in `backend/.env` | User-supplied credentials |
+|---|---|---|
+| Gemini | Set `GEMINI_API_KEY1`, `GEMINI_API_KEY2`, and `GEMINI_API_KEY3`. The same key can fill all three slots. `GEMINI_MODEL` selects the model. | Enable **Use my own Gemini API key** and enter one key for the run. |
+| JobsPipe | Set `JOB_SEARCH_PROVIDER=jobspipe` to make it the default. Fill in `JOBSPIPE_API_KEY`. | Choose **JobsPipe** and enter its API key. |
+| Adzuna | Set `JOB_SEARCH_PROVIDER=adzuna` to make it the default. Fill in `ADZUNA_APP_ID` and `ADZUNA_APP_KEY`. `ADZUNA_COUNTRY_CODE` is a fallback for locations without a country. | Choose **Adzuna** and enter the application ID and key. |
 
-| Provider | Settings |
-|---|---|
-| JobsPipe | Set `JOB_SEARCH_PROVIDER=jobspipe` and fill in `JOBSPIPE_API_KEY`. |
-| Adzuna | Set `JOB_SEARCH_PROVIDER=adzuna` and fill in `ADZUNA_APP_ID` and `ADZUNA_APP_KEY`. Set `ADZUNA_COUNTRY_CODE` as a fallback for locations without a country, for example `in` for India. |
-
-Keep `backend/.env` out of Git. The backend resolves `.env` from its working directory. Start it from `backend/` so it loads that file.
+The provider and credentials are locked after submission. Key fields disappear during clarification and plan review. Per-run credentials stay in backend memory and are excluded from graph checkpoints and report exports. Streamlit accepts user credentials over localhost HTTP or a configured HTTPS backend. Keep `backend/.env` out of Git.
 
 **Terminal 1 · FastAPI**
+
+Start FastAPI from `backend/` so it loads `backend/.env`.
 
 ```powershell
 Set-Location backend
@@ -38,24 +39,41 @@ From the project root:
 .\venv\Scripts\python.exe -m streamlit run frontend/app.py
 ```
 
-Open [Streamlit](http://localhost:8501). The backend exposes [interactive API docs](http://127.0.0.1:8000/docs) and a [health endpoint](http://127.0.0.1:8000/health). If the backend runs at a different address, set the `SCOUT_API_URL` process environment variable before starting Streamlit.
+Open [Streamlit](http://localhost:8501). FastAPI serves [interactive API docs](http://127.0.0.1:8000/docs) and a [health endpoint](http://127.0.0.1:8000/health). If FastAPI runs elsewhere, set `SCOUT_API_URL` in the Streamlit process environment.
 
-## Try a run
+## Try a hiring request
 
-- **Clear request.** Enter “Hire a mid-level Data Analyst in Bangalore, India, with 2–4 years of experience. Any work arrangement.” Review the plan and approve it or request a revision.
-- **Ambiguous request.** Enter “Hire an engineer in Texas.” Answer the clarification questions, then review the proposed plan. Both steps resume the same thread.
-- **Review the brief.** Compare the number of relevant postings with the approved target, check the example listings for individual findings, and download the Markdown and JSON reports.
+1. Enter a role and location. For example, use **Data Analyst in Bangalore, India, with 2–4 years of experience**. A vague request such as **Engineer in Texas** can trigger clarification.
+2. Review the proposed job titles, location, date window, and posting target. Approve the plan or request changes and review the revised proposal.
+3. Read the brief and download both formats. Check the relevant posting count, salary coverage, and example listings before interpreting the findings.
 
 ## How it works
 
-1. Streamlit submits the request to FastAPI and polls its session endpoint during processing. The backend also exposes Socket.IO events for clients that subscribe to updates.
-2. LangGraph checks request clarity and pauses for answers when needed. Gemini proposes a typed `search_jobs` call. The graph pauses again to let the user approve or revise the proposed search plan.
-3. After approval, the LangChain tool fetches postings from the configured provider. The graph deduplicates them and assesses relevance in batches of 50, classifying each unique posting once. The default target is 100 relevant postings. The graph can broaden the search at most twice while preserving the approved filters.
-4. The backend calculates counts and compensation statistics in Python, then generates a structured brief. Each insight can include up to three supporting listing examples from the retrieved sample.
+> **Graph image placeholder.** Add the exported diagram at `docs/talent-market-scout-graph.png`.
+
+<!-- Replace the placeholder above with ![Talent Market Scout workflow](docs/talent-market-scout-graph.png) -->
+
+The typed LangGraph workflow routes on request clarity and the count of relevant postings. FastAPI resumes clarification and plan review on the same thread. Gemini proposes a typed `search_jobs` tool call, and LangGraph executes it after approval. The default target is 100 relevant postings. The workflow can run one initial search plus up to two broadened searches while preserving the approved filters.
+
+Python aggregates classifications, demand, and pay. Gemini writes a Pydantic brief using those metrics, and the backend attaches example listings from the retrieved evidence. See the [graph and state reference](docs/graph.md) for the node map, state fields, and retry logic.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Gemini credentials missing | Start FastAPI from `backend/`, check the server key configuration, or enter a personal Gemini key for a new run. |
+| Gemini `429` | The request hit a rate or quota limit. Wait and retry, or start a new run using a Gemini project with available quota. |
+| Gemini `503` | Gemini is temporarily unavailable. Retry later. A `503` alone does not identify a quota issue. |
+| Gemini input token limit | Shorten the request or review a plan with a smaller posting target. |
+| Jobs provider error | Confirm the selected provider and credentials. If a later search attempt fails, the brief can use the earlier results and record the failed attempt. |
 
 ## Known limitations
 
-- Results reflect the configured provider and approved filters. The sample may underrepresent certain employers, roles, or work arrangements. The hiring outlook is a low-confidence estimate based on posting activity.
-- Salary disclosure and usable compensation are reported separately. A salary can be disclosed without containing a usable numeric range or pay period. Adzuna search results leave the pay period unspecified. The app does not apply exchange rates or count provider salary estimates as advertised compensation.
-- The backend uses one worker with in-memory sessions and checkpoints. A server restart clears those sessions. Batch analysis runs sequentially.
-- Controlled tests exercised clarification, plan revision and approval, retry limits, and evidence exports. One live Bangalore run was reviewed on an earlier version. Live provider coverage across the updated version remains unverified.
+- Posting counts and skill mentions describe the retrieved sample. The hiring outlook is low confidence because the workflow does not measure candidate supply or time to fill. Zero relevant postings produce an explicit insufficient-evidence outlook with a null category.
+- Salary disclosure and usable numeric pay are separate. Currency and pay-period gaps can reduce the usable sample. Provider estimates are excluded from disclosed pay, and the app does not apply exchange rates. The JSON compensation audit lists the normalized salary bounds and posting IDs used for the statistics.
+- Relevance analysis runs sequentially in batches of 50. The app uses one backend worker with in-memory sessions and checkpoints. Restarting the backend clears them. Runs with scoped provider clients expire after 30 minutes waiting for input.
+- Controlled tests covered the workflow and per-run credentials. Live JobsPipe briefs demonstrated both request paths, including a New York run with usable salaries. The locally applied compensation-audit patch awaits a live rerun.
+
+## Demo
+
+<!-- Add the public link to the 2–3 minute walkthrough here after recording. -->
